@@ -6,6 +6,7 @@ import tempfile
 import threading
 from dataclasses import replace as dataclass_replace
 from pathlib import Path
+from time import perf_counter
 
 from PySide6.QtCore import Qt, QUrl, QThreadPool, QTimer, QSize, Signal, QSettings
 from PySide6.QtGui import QAction, QKeySequence, QPixmap, QPainter, QPainterPath, QColor, QFontDatabase, QFont
@@ -32,7 +33,7 @@ from berofel.services.analysis import analyze_clips, repetitions_clips
 from berofel.services.ai_pipeline import (AIOptions, run_analysis, default_llama_cli,
     default_qwen_model, transcript_model_identity)
 from berofel.services.batch_editing import (plan_actions, run_edit_queue,
-    apply_reviewed_cuts, apply_reviewed_speedups)
+    apply_reviewed_cuts, apply_reviewed_speedups, retained_speedup_ranges)
 from berofel.services.automatic_cleanup import EditOptions, analyze_automatic_cleanup
 from berofel.services.subtitles import merge_reports, export_srt, timeline_words
 from berofel.services.action_scope import (ScopeSpec, resolve_scope, scope_summary,
@@ -1084,7 +1085,7 @@ class MainWindow(QMainWindow):
                 self.open_actions()
                 self.header.set_stage('review')
                 self.statusBar().showMessage(
-                    'As sugestões são revisadas antes de aplicar cortes. Não há cortes pendentes; '
+                    'Não há sugestões pendentes. A limpeza do Assistente local é aplicada diretamente; '
                     'escolha uma ação na aba Ações IA para analisar.')
         elif stage=='export':
             self.export_video()
@@ -3986,64 +3987,76 @@ class MainWindow(QMainWindow):
             selected,targets=self.actions_panel.selection()
         except ValueError as exc:
             QMessageBox.information(self,'Preparar limpeza',str(exc));self.open_actions();return
+        editable_ids={target.original_id for target in targets
+                      if self.project.can_edit_linked_av(target.original_id)}
+        selected=[clip for clip in selected if clip.id in editable_ids]
+        targets=[target for target in targets if target.original_id in editable_ids]
         if not targets:
-            QMessageBox.information(self,'Alcance','Escolha blocos de áudio/vídeo para analisar.')
+            QMessageBox.information(self,'Alcance','Escolha blocos editáveis de áudio ou vídeo para analisar.')
             self.open_actions();return
-        originals=copy.deepcopy({t.original_id:self.project.clip(t.original_id) for t in targets})
+        baseline=copy.deepcopy(self.project)
+        originals={target.original_id:baseline.clip(target.original_id) for target in targets}
         opts=self._ai_options(enable_qwen=False)
-        known={c.id:words_in_clip(self.project,c) for c in selected
-               if has_coverage(self.project,c,transcript_model_identity(opts),opts.language)}
+        known={c.id:words_in_clip(baseline,c) for c in selected
+               if has_coverage(baseline,c,transcript_model_identity(opts),opts.language)}
         count,seconds=scope_summary(targets)
         self.statusBar().showMessage(f'Limpeza local: {count} bloco(s), {format_timecode(seconds)}.')
 
         def worker(progress,control=None,stage=None):
-            return analyze_automatic_cleanup(selected,options,known_words=known,
+            plan=analyze_automatic_cleanup(selected,options,known_words=known,
                 progress=progress,control=control,stage=stage,ai_options=opts)
-
-        def ready(plan):
-            if not scope_is_still_valid(self.project,originals,targets):
-                QMessageBox.warning(self,'Alcance alterado',
-                    'Os blocos mudaram durante a análise. Nenhum resultado foi aplicado; '
-                    'os caches de Silero/ASR podem ser reutilizados ao executar novamente.')
-                return
-            findings=[]
+            if stage:stage('Aplicando limpeza automática na timeline')
+            started=perf_counter()
             by_target={target.original_id:target for target in targets}
+            findings=[]
             for candidate in plan.candidates:
                 target=by_target.get(candidate.clip_id)
                 original=originals.get(candidate.clip_id)
                 if target is None or original is None:continue
-                proposal=local_to_original_proposal(
-                    candidate.as_finding(original.title or 'Bloco'),target,original)
-                if .03 <= proposal['b']-proposal['a'] <= original.end-original.start:
+                local=candidate.as_finding(original.title or 'Bloco')
+                local['a']=max(0.,local['a'])
+                local['b']=min(local['b'],target.source_end-target.source_start)
+                proposal=local_to_original_proposal(local,target,original)
+                if proposal['b']-proposal['a']>=.03:
                     findings.append(proposal)
-            has_text=options.remove_fillers or options.analyze_context
-            reports=plan.reports if has_text else []
-            if reports or findings:
+
+            if control:control.checkpoint()
+            working=copy.deepcopy(baseline)
+            if options.remove_fillers or options.analyze_context:
+                merge_reports(working,plan.reports)
+                if plan.stats.get('transcription_calls'):
+                    record_coverage(working,plan.reports,transcript_model_identity(opts),opts.language)
+            cuts=[item for item in findings if item['type']!='speedup']
+            speedups=[item for item in findings if item['type']=='speedup']
+            remapped=apply_reviewed_cuts(working,targets,cuts,control=control)
+            speedups=retained_speedup_ranges(speedups,cuts)
+            speed_result=apply_reviewed_speedups(
+                working,originals,remapped,speedups,control=control)
+            if control:control.checkpoint()
+            return working,remapped,findings,speed_result,plan.metrics,perf_counter()-started
+
+        def ready(result):
+            working,remapped,findings,speed_result,metrics,apply_seconds=result
+            if self.project!=baseline:
+                self.statusBar().showMessage(
+                    'O projeto mudou durante a limpeza. Execute de novo para usar os tempos atuais.')
+                return
+            changed=working!=baseline
+            if changed:
                 self.snapshot()
-                if reports:
-                    merge_reports(self.project,reports)
-                    if plan.stats.get('transcription_calls'):
-                        record_coverage(self.project,reports,transcript_model_identity(opts),opts.language)
-                self.refresh(list(originals))
-            if findings:
-                self._review(findings,'Revisar limpeza automática · cortes locais')
-            else:
-                QMessageBox.information(self,'Limpeza automática',
-                    'Análise concluída. Nenhum corte suficientemente seguro foi sugerido. '
-                    'Transcrições novas foram preservadas no projeto.')
-            metrics=plan.metrics;stats=plan.stats
-            memory_values=[metrics.get('vad_pipeline_peak_rss_mib'),
-                           metrics.get('transcription_pipeline_peak_rss_mib')]
-            memory_text=(f' · pico RSS {max(value for value in memory_values if value is not None):.0f} MiB'
-                         if any(value is not None for value in memory_values) else '')
-            self.statusBar().showMessage(
-                f'Limpeza local concluída · {len(findings)} sugestão(ões) · '
-                f'Silero/extração {metrics.get("vad_pipeline_seconds",0):.1f}s · ASR/extração '
-                f'{metrics.get("transcription_pipeline_seconds",0):.1f}s · '
-                f'regras {metrics.get("text_rules_seconds",0):.2f}s · '
-                f'cache {metrics.get("cache_hits",0)} acertos · '
-                f'{stats.get("overlap_conflicts",0)} conflito(s) de sobreposição preservado(s) para revisão'
-                f'{memory_text}.')
+                self.project=working
+                self._reveal_ai_edit_result(remapped,findings)
+            status=(
+                f'Limpeza concluída · {len(findings)} sugestões processadas · '
+                f'Timeline {format_timecode(baseline.duration)} → {format_timecode(working.duration)} · '
+                f'Silero {metrics.get("vad_pipeline_seconds",0):.1f}s · '
+                f'ASR {metrics.get("transcription_pipeline_seconds",0):.1f}s · '
+                f'regras {metrics.get("text_rules_seconds",0):.2f}s · aplicação {apply_seconds:.2f}s')
+            if speed_result['skipped']:
+                status+=f" · {len(speed_result['skipped'])} acelerações não aplicadas: {speed_result['skipped'][0]}"
+            if changed:
+                status+=' · Ctrl+Z desfaz.'
+            self.statusBar().showMessage(status)
 
         self._ai_busy=True
         self.actions_panel.busy(True)

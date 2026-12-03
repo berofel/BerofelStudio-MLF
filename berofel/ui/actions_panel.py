@@ -80,7 +80,7 @@ class ActionsPanel(QScrollArea):
                                        'border-radius:9px;padding:3px 7px;font-size:9px;font-weight:750;')
         assistant_head.addWidget(self.local_badge)
         box.addLayout(assistant_head)
-        subtitle=QLabel('Analisar e revisar')
+        subtitle=QLabel('Limpeza automática')
         subtitle.setStyleSheet('font-size:15px;font-weight:800;color:#f1f3f5;')
         box.addWidget(subtitle)
         description=QLabel('Escolha o alcance e as funções. A fila Batata Quente executa as etapas '
@@ -148,7 +148,7 @@ class ActionsPanel(QScrollArea):
         presets=QHBoxLayout()
         self.presets_row=presets
         all_btn=QPushButton('Edição completa')
-        all_btn.setToolTip('Analisa os três módulos locais; revise as sugestões antes de aplicar.')
+        all_btn.setToolTip('Seleciona os três módulos locais de limpeza.')
         all_btn.clicked.connect(lambda:self.set_actions(('silence','fillers','context')))
         presets.addWidget(all_btn)
         clear_btn=QPushButton('Desmarcar')
@@ -161,7 +161,7 @@ class ActionsPanel(QScrollArea):
                                       'border-radius:5px;padding:7px 8px;font-weight:650;')
         box.addWidget(self.plan_label)
         self.batch_button=QPushButton('▶ APLICAR EDIÇÃO · executar fila')
-        self.batch_button.setToolTip('Executar a fila selecionada no alcance escolhido.')
+        self.batch_button.setToolTip('Analisa e aplica as ações selecionadas. Ctrl+Z desfaz a edição.')
         self.batch_button.setObjectName('batch_apply')
         self.batch_button.setStyleSheet('QPushButton#batch_apply{background:#ff8126;color:#24170f;'
                                         'font-weight:850;padding:10px;border:1px solid #ff9a4e;border-radius:6px;} '
@@ -280,7 +280,7 @@ class ActionsPanel(QScrollArea):
         if needs_text: stages.append('Parakeet TDT v3 ONNX INT8/CPU se necessário')
         stages.append('regras locais em Python')
         self.plan_label.setText('Limpeza local: ' + ' → '.join(stages) +
-            '\nSem Qwen/LLM. Cada corte aguarda revisão; Contexto sozinho não remove pausas.')
+            '\nSem Qwen/LLM. As sugestões vão direto para a timeline. Ctrl+Z desfaz a edição.')
         self.batch_button.setEnabled(not self._busy)
 
     def _trigger_batch(self):

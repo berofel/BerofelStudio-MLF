@@ -262,6 +262,47 @@ def _split_timeline_and_remap_targets(project, ids, at, targets):
         targets[:]=rebuilt
 
 
+def retained_speedup_ranges(speedups, cuts):
+    """Accelerate the surviving source ranges when a cut and speedup overlap."""
+    from bisect import bisect_right
+
+    cuts_by_clip={}
+    for cut in cuts:
+        cuts_by_clip.setdefault(cut['clip_id'],[]).append((cut['a'],cut['b']))
+    for intervals in cuts_by_clip.values():
+        intervals.sort()
+    # Prefix maxima skip all earlier cuts ending at or before the speedup start,
+    # including short ranges nested in a longer cut.
+    ends_by_clip={}
+    for clip_id,intervals in cuts_by_clip.items():
+        latest=float('-inf')
+        ends=[]
+        for _,end in intervals:
+            latest=max(latest,end)
+            ends.append(latest)
+        ends_by_clip[clip_id]=ends
+
+    retained=[]
+    for item in speedups:
+        clip_id=item['clip_id']
+        start,end=item['a'],item['b']
+        intervals=cuts_by_clip.get(clip_id,())
+        index=bisect_right(ends_by_clip.get(clip_id,()),start)
+        while index<len(intervals):
+            cut_start,cut_end=intervals[index]
+            if cut_start>=end:
+                break
+            if start<cut_start:
+                retained.append(dict(item,a=start,b=cut_start))
+            start=max(start,cut_end)
+            if start>=end:
+                break
+            index+=1
+        if start<end:
+            retained.append(dict(item,a=start))
+    return retained
+
+
 def apply_reviewed_speedups(project, originals, targets, findings, *, default_speed=2.0,
                             control=None):
     """Time-compress reviewed voice-free gameplay spans non-destructively.
