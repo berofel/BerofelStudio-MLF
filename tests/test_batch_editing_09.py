@@ -7,7 +7,7 @@ from berofel.core.project import Project,Clip
 from berofel.services.action_scope import ScopeSpec,resolve_scope
 from berofel.services.batch_editing import (
     plan_actions,spoken_clips,run_edit_queue,apply_reviewed_cuts,
-    apply_reviewed_speedups)
+    apply_reviewed_speedups,retained_speedup_ranges)
 from berofel.services.subtitles import merge_reports
 from berofel.services.caption_actions import create_auto_captions,scoped_cues
 
@@ -19,6 +19,24 @@ class QueueTests(unittest.TestCase):
                            track_id=self.project.tracks[0].id,speed=2,timeline_start=10)
         self.project.add_clip(self.original)
         self.clips,self.targets=resolve_scope(self.project,ScopeSpec(mode='one',selected_ids=(self.original.id,)))
+
+    def test_cleanup_accelerates_both_survivors_after_an_overlapping_cut(self):
+        project=Project()
+        clip=project.add_clip(Clip('game.mp4',0,16,kind='video',
+            track_id=project.tracks[0].id,source_length=16))
+        _,targets=resolve_scope(project,ScopeSpec('project'))
+        cuts=[{'clip_id':clip.id,'a':6.,'b':8.},{'clip_id':clip.id,'a':7.,'b':8.}]
+        speedups=[{'clip_id':clip.id,'a':4.,'b':12.,'type':'speedup','speed':2.}]
+        originals={clip.id:copy.deepcopy(clip)}
+        remapped=apply_reviewed_cuts(project,targets,cuts)
+        retained=retained_speedup_ranges(speedups,cuts)
+        self.assertEqual([(item['a'],item['b']) for item in retained],[(4.,6.),(8.,12.)])
+        result=apply_reviewed_speedups(project,originals,remapped,retained)
+        self.assertEqual(result['skipped'],[])
+        self.assertEqual(len(result['applied']),2)
+        self.assertAlmostEqual(project.duration,11.)
+        self.assertEqual(sorted((piece.start,piece.end,piece.speed) for piece in project.clips),
+                         [(0,4,1),(4,6,2),(8,12,2),(12,16,1)])
 
     def test_plan_order_dedup_and_empty(self):
         plan=plan_actions(['subtitles','fillers','silence','transcribe','context'])

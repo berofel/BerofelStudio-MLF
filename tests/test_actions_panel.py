@@ -1012,6 +1012,72 @@ class ActionsUITests(unittest.TestCase):
         finally:
             win.close();self.app.processEvents()
 
+    def test_assistant_applies_full_cleanup_directly_and_undo_restores_50_minutes(self):
+        from berofel.services.automatic_cleanup import CutCandidate, EditOptions, EditPlan
+        from berofel.services.action_scope import ScopeSpec, resolve_scope
+
+        win=MainWindow()
+        try:
+            clip=win.project.add_clip(Clip('',0,3000,track_id=win.project.tracks[0].id))
+            scope=resolve_scope(win.project,ScopeSpec('project'))
+            plan=EditPlan(EditOptions(remove_silences=True,remove_fillers=True,analyze_context=True))
+            for i in range(300):
+                start=10*i+2
+                for offset,module,risky in [(0.,'silence',False),(2.,'filler',False),
+                                            (3.,'context',True)]:
+                    plan.candidates.append(CutCandidate(clip.id,start+offset,start+offset+3,
+                        module,(),95,module,f'{i}-{module}',requires_individual_review=risky))
+
+            def run_inline(worker,callback,**kwargs):
+                callback(worker(None))
+
+            win.actions_panel.set_actions(('silence','fillers','context'))
+            with patch.object(win.actions_panel,'selection',return_value=scope), \
+                 patch.object(win,'_task',side_effect=run_inline), \
+                 patch.object(win,'_review') as review, \
+                 patch.object(SuggestionsDialog,'exec') as dialog, \
+                 patch('berofel.ui.window.analyze_automatic_cleanup',return_value=plan) as analyze:
+                win.actions_panel.batch_button.click()
+            analyze.assert_called_once()
+            review.assert_not_called()
+            dialog.assert_not_called()
+            self.assertEqual(len(win.history),1)
+            self.assertEqual(len(win.project.clips),301)
+            self.assertEqual(win.project.duration,1200)
+            self.assertIn('900 sugestões processadas',win.statusBar().currentMessage())
+            win.undo()
+            self.assertEqual(win.project.duration,3000)
+            self.assertEqual(win.project.clips[0].id,clip.id)
+            win.redo()
+            self.assertEqual(win.project.duration,1200)
+        finally:
+            win.close()
+
+    def test_automatic_cleanup_discards_results_after_project_changes(self):
+        from berofel.services.automatic_cleanup import CutCandidate, EditOptions, EditPlan
+        from berofel.services.action_scope import ScopeSpec, resolve_scope
+
+        win=MainWindow()
+        try:
+            clip=win.project.add_clip(Clip('',0,30,track_id=win.project.tracks[0].id))
+            scope=resolve_scope(win.project,ScopeSpec('project'))
+            plan=EditPlan(EditOptions(remove_silences=True),[
+                CutCandidate(clip.id,5.,10.,'Pausa',(),95,'silence','first')])
+
+            def run_after_edit(worker,callback,**kwargs):
+                win.project.clip(clip.id).start=3
+                callback(worker(None))
+
+            with patch.object(win.actions_panel,'selection',return_value=scope), \
+                 patch.object(win,'_task',side_effect=run_after_edit), \
+                 patch('berofel.ui.window.analyze_automatic_cleanup',return_value=plan):
+                win.execute_automatic_cleanup(('silence',))
+            self.assertEqual([(clip.start,clip.end) for clip in win.project.clips],[(3,30)])
+            self.assertEqual(len(win.history),0)
+            self.assertIn('O projeto mudou',win.statusBar().currentMessage())
+        finally:
+            win.close()
+
     def test_context_shortcut_uses_local_cleanup_entrypoint(self):
         win=MainWindow()
         try:
