@@ -3,14 +3,44 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal, QUrl
+from PySide6.QtCore import Qt, Signal, QUrl, QMimeData
 from PySide6.QtGui import QColor, QDrag
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QPushButton, QScrollArea, QStackedWidget, QToolButton, QVBoxLayout,
     QWidget,
 )
-from .wheel_controls import WheelGuardComboBox as QComboBox
+from berofel.core.editing import TRANSITION_MIME, TRANSITION_STYLES
+
+
+class TransitionButton(QPushButton):
+    def __init__(self, label, style, mime_type=TRANSITION_MIME):
+        super().__init__(label)
+        self.style_id = style
+        self.mime_type = mime_type
+        self.press_point = None
+
+    def mousePressEvent(self,event):
+        if event.button()==Qt.MouseButton.LeftButton:
+            self.press_point=event.position()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self,event):
+        if (self.press_point is not None and event.buttons() & Qt.MouseButton.LeftButton and
+                (event.position()-self.press_point).manhattanLength()>=QApplication.startDragDistance()):
+            self.press_point=None
+            self.setDown(False)
+            mime=QMimeData()
+            mime.setData(self.mime_type,self.style_id.encode('utf-8'))
+            drag=QDrag(self)
+            drag.setMimeData(mime)
+            drag.exec(Qt.DropAction.CopyAction)
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self,event):
+        self.press_point=None
+        super().mouseReleaseEvent(event)
 
 
 class MediaList(QListWidget):
@@ -120,13 +150,13 @@ class LibraryDock(QFrame):
         self.transition_page=QWidget();transitions=QVBoxLayout(self.transition_page)
         transitions.setContentsMargins(9,8,9,8);transitions.setSpacing(7)
         transitions.addWidget(QLabel('TRANSIÇÕES DISPONÍVEIS'))
-        transitions.addWidget(QLabel('Efeitos aplicados entre dois clipes visuais adjacentes.'))
+        tip=QLabel('Arraste um efeito para um vídeo ou para a junção de dois blocos.')
+        tip.setWordWrap(True)
+        transitions.addWidget(tip)
         self.transition_buttons=[]
-        for label,key,description in (
-                ('Dissolvência','dissolve','Sobreposição gradual de imagem e áudio.'),
-                ('Deslizar da direita','slide','Entrada lateral com crossfade de áudio.'),
-                ('Zoom suave','zoom','Aproximação progressiva com crossfade de áudio.')):
-            button=QPushButton(label);button.setToolTip(description)
+        for key,label in TRANSITION_STYLES.items():
+            button=TransitionButton(label,key)
+            button.setToolTip('Arraste para a timeline ou clique para aplicar aos blocos selecionados.')
             button.clicked.connect(lambda _checked=False,value=key:self.transition_requested.emit(value))
             transitions.addWidget(button);self.transition_buttons.append(button)
         transitions.addStretch(1)

@@ -15,6 +15,7 @@ from berofel.services.multivoice_narration import (
     save_script_checkpoint, update_line_text,
 )
 from berofel.services.narration_service import persistent_folder
+from berofel.services.voice_intelligence.delivery import ReadingDirection
 
 
 def _wav(path: Path, frames: int = 2400):
@@ -97,6 +98,21 @@ class MultiVoiceScriptTests(unittest.TestCase):
         self.assertEqual(restored.to_dict(), script.to_dict())
         self.assertEqual(restored.pause_ms, 425)
         self.assertEqual(DEFAULT_PAUSE_MS, 200)
+
+    def test_reading_direction_roundtrip_and_cache_fingerprint(self):
+        script = create_script('[001 | V1]\nUma fala curta.',
+            {'V1': {'profile_id': 'p1'}}, 'qwen3-tts-purec-int8')
+        baseline = script_generation_fingerprint(script)
+        line = script.lines[0]
+        key_neutral = synthesis_cache_key(line, {'id': 'p1'}, script.engine_id, 6,
+                                          voice_fingerprint='voice-hash')
+        script.directions['p1'] = ReadingDirection(paragraphs=True)
+        restored = MultiVoiceScript.from_dict(json.loads(json.dumps(script.to_dict())))
+        self.assertEqual(restored.directions['p1'], ReadingDirection(paragraphs=True))
+        self.assertNotEqual(script_generation_fingerprint(restored), baseline)
+        self.assertNotEqual(key_neutral, synthesis_cache_key(
+            line, {'id': 'p1'}, script.engine_id, 6, voice_fingerprint='voice-hash',
+            direction=ReadingDirection(paragraphs=True)))
 
     def test_generation_fingerprint_ignores_runtime_state_but_detects_script_edits(self):
         script = create_script('[001 | V1]\nOriginal',

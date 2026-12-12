@@ -61,7 +61,8 @@ class StudioHeader(QWidget):
         self.project_menu_button.setObjectName('projectMenu')
         menu=QMenu(self.project_menu_button)
         for label,key in (('Novo projeto','new'),('Abrir projeto…','open'),
-                          ('Salvar projeto','save'),('Restaurar layout padrão','reset_layout')):
+                          ('Salvar projeto','save'),('Recuperações de projeto…','recovery'),
+                          ('Restaurar layout padrão','reset_layout')):
             action=menu.addAction(label)
             action.triggered.connect(lambda checked=False,value=key:self.project_action.emit(value))
         self.project_menu_button.setMenu(menu)

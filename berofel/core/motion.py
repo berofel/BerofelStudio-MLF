@@ -7,10 +7,11 @@ from __future__ import annotations
 import math
 
 ANIMATABLE = ('pos_x', 'pos_y', 'scale', 'opacity', 'volume', 'rotation')
+INTERNAL_CURVES = (*ANIMATABLE,'director_mute')
 
 
 def _validate(field, points):
-    if field not in ANIMATABLE:
+    if field not in INTERNAL_CURVES:
         raise ValueError(f'Propriedade não animável: {field}')
     if not isinstance(points, list):
         raise ValueError('Keyframes devem ser uma lista.')
@@ -86,7 +87,7 @@ def slice_keyframes(keyframes, start, end):
     """Corta uma curva em [start,end], incluindo valor calculado nas bordas."""
     result={}
     for field, points in keyframes.items():
-        if field not in ANIMATABLE or not points: continue
+        if field not in INTERNAL_CURVES or not points: continue
         pts=_validate(field, points)
         first=interpolate(pts,start,pts[0]['value'])
         last=interpolate(pts,end,pts[-1]['value'])
@@ -115,8 +116,7 @@ def ff_expr(clip, field, var='t', time_offset=0.0, value_factor=1.0):
     points=_validate(field,points)
     v=lambda p: f'{float(p["value"])*value_factor:.8f}'
     t=lambda p: f'{float(p["t"])-time_offset:.8f}'
-    expr=v(points[-1])
-    for a,b in reversed(list(zip(points,points[1:]))):
+    def segment(a,b):
         u=f'max(0,min(1,({var}-{t(a)})/{max(1e-6,b["t"]-a["t"]):.8f}))'
         ease=a.get('easing','linear')
         if ease=='ease-in': f=f'({u})*({u})'
@@ -127,5 +127,16 @@ def ff_expr(clip, field, var='t', time_offset=0.0, value_factor=1.0):
             f=f'(3*(1-({u}))*(1-({u}))*({u})*{c1:.8f}+' \
               f'3*(1-({u}))*({u})*({u})*{c2:.8f}+({u})*({u})*({u}))'
         else:f=u
-        expr=f'if(lt({var},{t(b)}),({v(a)}+({v(b)}-{v(a)})*({f})),{expr})'
-    return f'if(lt({var},{t(points[0])}),{v(points[0])},{expr})'
+        return f'({v(a)}+({v(b)}-{v(a)})*({f}))'
+
+    def tree(first,last):
+        if first==last:
+            return segment(points[first],points[first+1])
+        middle=(first+last)//2
+        return f'if(lt({var},{t(points[middle+1])}),{tree(first,middle)},{tree(middle+1,last)})'
+
+    if len(points)==1:
+        return v(points[0])
+    body=tree(0,len(points)-2)
+    return (f'if(lt({var},{t(points[0])}),{v(points[0])},'
+            f'if(lt({var},{t(points[-1])}),{body},{v(points[-1])}))')

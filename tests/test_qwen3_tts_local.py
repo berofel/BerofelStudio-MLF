@@ -15,7 +15,7 @@ class QwenLocalCloneTests(unittest.TestCase):
     def test_canonical_service_rejects_unreviewed_ptbr_transcript_before_backend(self):
         request=NarrationRequest(text='frase nova',voice='voice.wav',consent=True,
             engine='qwen3-tts-local',language='portuguese',
-            reference_text='rascunho do Whisper',reference_text_reviewed=False)
+            reference_text='rascunho do Parakeet',reference_text_reviewed=False)
         with patch('berofel.services.qwen3_tts_local.generate_local_clone') as backend:
             with self.assertRaisesRegex(ValueError,'ainda não foi confirmada'):
                 generate_narration(request)
@@ -424,6 +424,8 @@ class QwenLocalCloneTests(unittest.TestCase):
             self.assertAlmostEqual(report['duration'],3.0,places=2)
             self.assertAlmostEqual(report['audible_signal_seconds'],3.0,delta=.05)
             self.assertGreater(report['rms_dbfs'],-15)
+            self.assertEqual(report['spectral_features']['status'],'measured')
+            self.assertEqual(len(report['spectral_features']['mfcc_median']),13)
             self.assertEqual(source.read_bytes(),original)
 
     def test_reference_quality_warns_when_more_than_half_is_silent(self):
@@ -467,16 +469,53 @@ class QwenLocalCloneTests(unittest.TestCase):
 [silencedetect] silence_start: 70.0
 [silencedetect] silence_end: 3540.0 | silence_duration: 3470.0
 '''
+        class SilenceScanProcess:
+            returncode = 0
+
+            def __init__(self, _command, *, stderr, **_kwargs):
+                stderr.write(silence_log.encode('utf-8'))
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
         with patch('berofel.services.ffmpeg.ffmpeg_path',return_value='ffmpeg'), \
              patch('berofel.services.ffmpeg.media_info',return_value=(3600.0,False,True)), \
-             patch('berofel.services.audio_reference.subprocess.run',return_value=type(
-                 'Result',(),{'returncode':0,'stderr':silence_log})()) as run:
+             patch('berofel.services.audio_reference._silero_speech_regions',
+                   return_value=None), \
+             patch('berofel.services.audio_reference.subprocess.Popen',
+                   side_effect=SilenceScanProcess) as process:
             start,length,active= _best_reference_window(source,123,456)
         self.assertEqual(length,30.0)
         self.assertGreaterEqual(start,40.0)
         self.assertAlmostEqual(start,40.0)
         self.assertEqual(active,1.0)
-        self.assertTrue(any('silencedetect' in arg for arg in run.call_args.args[0]))
+        self.assertTrue(any('silencedetect' in arg
+                            for call in process.call_args_list
+                            for arg in call.args[0]))
+
+    def test_hour_long_uniform_speech_scans_pcm_candidates_across_full_timeline(self):
+        from berofel.services.audio_reference import _best_reference_window
+        source='hour-long-reference.wav'
+        measured=[]
+        def measure(_source,_binary,start,duration,_cancel_event=None):
+            measured.append((float(start),float(duration)))
+            return {'rms_dbfs':-24.,'clipped_fraction':0.,
+                    'near_silence_fraction':0.,'pitch_trackability':.8}
+        with patch('berofel.services.ffmpeg.ffmpeg_path',return_value='ffmpeg'), \
+             patch('berofel.services.ffmpeg.media_info',return_value=(3600.,False,True)), \
+             patch('berofel.services.audio_reference._silero_speech_regions',
+                   return_value=[(0.,3600.)]), \
+             patch('berofel.services.audio_reference._candidate_acoustic_metrics',
+                   side_effect=measure):
+            _best_reference_window(source,123,456)
+        self.assertEqual(len(measured),8)
+        self.assertLess(measured[0][0],300.)
+        self.assertGreater(measured[-1][0],3540.)
+        centers=[start+length/2 for start,length in measured]
+        self.assertGreaterEqual(centers[-1]-centers[0],3540.)
 
     def test_real_ffmpeg_scan_selects_later_voice_activity_without_changing_source(self):
         import numpy as np

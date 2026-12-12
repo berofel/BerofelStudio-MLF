@@ -74,12 +74,23 @@ def crop_project(project: Project, position: float, length: float | None = None,
     result = Project(name=project.name, markers=copy.deepcopy(project.markers), width=project.width,
                      height=project.height, fps=project.fps,
                      media=list(project.media), tracks=copy.deepcopy(project.tracks), clips=[])
+    existing_fade_windows=getattr(project,'_fade_windows',{})
+    result._fade_windows={}
+    # Os blocos de preenchimento ficam vinculados mesmo fora da janela de
+    # prévia. Guardar o original preserva os trims e as curvas do bloco.
+    result._chroma_links=getattr(project,'_chroma_links',None)
+    if result._chroma_links is None:
+        result._chroma_links=project.chroma_fill_links()
+    result._chroma_canvas=getattr(project,'_chroma_canvas',(project.width,project.height))
     for clip in project.clips:
         left = max(start, clip.timeline_start)
         right = min(end, clip.timeline_end)
         if right - left <= 0.0001:
             continue
         delta = left - clip.timeline_start
+        original,offset=existing_fade_windows.get(clip.id,(clip,0.))
+        if any((original.fade_in,original.fade_out,original.audio_fade_in,original.audio_fade_out)):
+            result._fade_windows[clip.id]=(original,offset+delta)
         result.clips.append(replace(clip, start=clip.start + delta*clip.speed,
                                     end=clip.start + (delta+right-left)*clip.speed,
                                     keyframes=slice_keyframes(clip.keyframes,delta,delta+right-left),
@@ -153,6 +164,23 @@ def prepare_commands(project: Project, position: float, tempdir: str | Path,
     fps = max(10, min(60, int(fps)))
     preferred = min(PREVIEW_WINDOW_SECONDS, float(window) if window is not None else PREVIEW_WINDOW_SECONDS)
     length = _window_length(project, position, preferred)
+    remaining = project.duration - position
+    if length < remaining:
+        # Raw video and PCM must hand off at the same whole frame.
+        length = min(remaining, max(1, math.floor(length * fps + 1e-7)) / fps)
+        boundary = position + length
+        active_fades = []
+        for clip in _overlapping_clips(project, boundary-1/fps, boundary+1/fps):
+            incoming = max(clip.fade_in, clip.audio_fade_in)
+            outgoing = max(clip.fade_out, clip.audio_fade_out)
+            for start, end in ((clip.timeline_start, clip.timeline_start+incoming),
+                               (clip.timeline_end-outgoing, clip.timeline_end)):
+                if start < boundary < end:
+                    active_fades.append(start)
+        if active_fades:
+            earlier = math.floor((min(active_fades)-position)*fps)/fps
+            if earlier >= PREVIEW_MIN_WINDOW:
+                length = earlier
     profile = current_profile()
     base = [ffmpeg_path(), '-hide_banner', '-loglevel', 'error', '-nostdin',
             '-threads', str(profile.preview_threads),
@@ -164,7 +192,8 @@ def prepare_commands(project: Project, position: float, tempdir: str | Path,
         window_project.fps = fps
         # Proxies somente na prévia, sem afetar exportação original.
         for clip in window_project.clips:
-            if clip.kind == 'video':
+            # O proxy H.264 descarta alfa e altera a crominância da máscara.
+            if clip.kind == 'video' and not clip.chroma_enabled:
                 lightweight = find_proxy(clip.source)
                 if lightweight: clip.source = lightweight
         vi, vf, _ = _graph_and_inputs(window_project, str(tempdir / 'video'),

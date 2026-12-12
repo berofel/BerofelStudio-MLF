@@ -46,3 +46,101 @@ Registros de decisões confirmadas pelo código atual. Uma decisão não substit
 - **Consequências:** cache separado por texto, referência, backend, threads e identidade dos arquivos de runtime/modelo; arquivos existentes são preservados após regeneração ou remoção de um bloco.
 - **Limite técnico:** Pure C fixa o x-vector no servidor durante o startup (`--load-voice`) e não aceita embedding por requisição. A fila reutiliza o processo dentro de cada lote, mas troca de personagem reinicia o servidor/modelo. “Uma carga de modelo para todo o roteiro” continua bloqueado pelo contrato do runtime instalado; múltiplas instâncias simultâneas violariam a meta de RAM do PC de referência.
 - **Evidência:** `services/multivoice_narration.py`, `ui/multivoice_panel.py`, `ui/window.py`, `core/project.py`, `docs/NARRACAO_MULTIVOZES.md`. O documento registra uma execução histórica de 100 falas com as V IDs compartilhando a única referência local; isso não mede troca de identidade vocal. Nesta revisão, o smoke Qt reproduzido executou duas falas iguais (uma inferência e um cache hit) nos backends Pure C e Native Q4 e verificou timeline, round-trip e WAV/MP4. Há um teste de orquestração sintético 70/20/10 que gera 100 WAVs e regenera apenas a fala 047. O validador offline agora aceita `--profile-v3` para executar o caso Qwen real de 100 falas, mas esse caso ainda não foi executado porque só há uma gravação autorizada distinta no computador.
+
+## ADR-006 — Perfil de amostragem experimental do Qwen
+
+- **Estado:** Implementado como opção explícita, não padrão.
+- **Decisão:** `steady` mantém os parâmetros históricos (Pure C: temperature 0.50, top-k 50, top-p 1.0, repetition penalty 1.05; worker Python conserva a chamada histórica sem parâmetros extras). `natural` é uma variante de comparação (Pure C: temperature 0.65; Python: temperature 1.00; demais valores iguais) e integra a identidade do cache. O seletor fica disponível para Pure C e Qwen Python local; Native Q4 não oferece o seletor.
+- **Motivo:** permitir comparação A/B com mesmo texto e referência, sem alterar silenciosamente as gerações existentes.
+- **Limites:** “Naturalidade experimental” descreve uma configuração, não uma melhora garantida. A escolha amostrada pode alterar pronúncia e consistência; requer escuta comparativa. O serviço não declara qualidade perceptual a partir de testes funcionais.
+- **Evidência:** `services/voice_intelligence/sampling.py`, `services/qwen3_purec_tts.py`, `services/qwen3_tts_worker.py`, `services/narration_service.py`, `ui/narration_panel.py` e testes do perfil de amostragem.
+
+## ADR-007 — Redução opcional de fundo agudo estacionário
+
+- **Estado:** Integrada como opção manual e desligada por padrão; validação perceptiva com voz real permanece pendente.
+- **Decisão:** O modo `moderado`/`forte` analisa a narração concluída uma vez, exige evidência de fundo agudo estacionário nas pausas e grava um WAV novo. A origem e os manifestos existentes são preservados; quando a evidência é insuficiente, a saída permanece sem alteração.
+- **Compatibilidade:** Disponível apenas para Pure C. É mutuamente exclusiva com o Auto Studio BVI 3.2/3.3 para não empilhar dois redutores de ruído. A seleção e a versão do filtro fazem parte das assinaturas de cache/manifestações multivozes.
+- **Limites:** O algoritmo não é um removedor universal, não separa com garantia sibilância de ruído e não prova redução durante a fala. A decisão é heurística; escuta do resíduo e comparação da mesma tomada continuam necessárias.
+- **Evidência:** `services/voice_intelligence/hiss.py`, `services/narration_service.py`, `services/multivoice_narration.py`, `ui/narration_panel.py`, `ui/multivoice_panel.py`, `scripts/tratar_chiado.py` e `tests/test_narration_hiss.py`.
+
+## ADR-008 — Recuperação local e atualização segura da timeline
+
+A timeline aplica edições vindas da cena quando o evento de mouse do Qt já
+terminou. Antes de recriar a cena, a interface descarta referências à cena
+anterior e encerra gestos em andamento. Após dividir, seleciona a parte à
+direita. Os instantâneos do histórico podem compartilhar listas imutáveis de
+transcrição enquanto guardados. Desfazer e refazer materializam cópias editáveis.
+
+A recuperação guarda um JSON por projeto ou rascunho em `%LOCALAPPDATA%/BFS/recovery`.
+O editor agenda a gravação fora da thread da interface após as edições e
+verifica alterações periodicamente. Uma gravação atômica substitui a cópia
+anterior. Ao abrir o programa, a cópia mais recente pode ser recuperada.
+O menu **Projeto → Recuperações de projeto** permite abrir ou excluir cada
+cópia. Se o projeto original tiver sido substituído ou alterado fora da sessão,
+a recuperação abre como rascunho. Projetos antigos ainda podem oferecer o
+arquivo lateral `.autosave` na abertura do original.
+
+**Fechar lacunas** permite escolher uma camada. Clipes vinculados e legendas
+ancoradas acompanham o deslocamento. Outras camadas mantêm sua posição.
+Camadas bloqueadas e colisões de acompanhantes impedem a operação.
+
+A validação Windows processou 24 divisões pela lâmina com MP4 de teste e
+reabriu a cópia com 25 clipes. Um teste em processo isolado encerrou o editor
+de forma abrupta depois de confirmar a gravação e recuperou o corte de um
+rascunho sem caminho. O relatório local `%LOCALAPPDATA%/BFS/logs/studio-crash.log`
+registra falhas que o runtime Python consegue capturar.
+
+## ADR-009 — Máscara do Chroma Key e acompanhamento de tela
+
+Prévia e exportação multiplicam a máscara de cor pela transparência
+de origem antes de aplicar opacidade, fades e escala. O Chroma Key usa
+crominância com amostragem 4:4:4, e cores neutras são tratadas em RGB.
+O conta-gotas amostra o clipe isolado antes dos ajustes de cor. A máscara
+é calculada sobre a mesma entrada, enquanto os ajustes de cor e a
+redução de reflexo atuam no primeiro plano. Para verdes e azuis a
+compensação de sombras usa uma tabela Cb/Cr no filtro nativo
+[`lut2`](https://ffmpeg.org/ffmpeg-filters.html#lut2_002c-tlut2). A direção
+da crominância determina o recorte e um piso preserva cores neutras.
+O usuário pode voltar à distância da cor escolhida desativando a opção.
+**Ver transparência** usa um fundo quadriculado apenas no quadro de
+inspeção.
+
+**Delimitar área do Chroma Key** guarda um retângulo na referência
+normalizada da mídia, antes de crop, rotação ou escala. Na opção de
+contorno, o grafo calcula bordas RGB em uma cópia limitada a 960×720,
+aplica o nível escolhido e preenche o fundo a partir da borda do
+retângulo. Contornos fechados viram uma máscara de primeiro plano e a
+suavidade ajusta a transição. **Cor + contorno** protege esses interiores
+mesmo se tiverem a cor amostrada. A máscara volta às dimensões originais
+e a cor do assunto vem da própria mídia. O mesmo grafo roda na prévia e
+na exportação. Para contornos com interrupções ou fundo texturizado,
+ajuste o nível de bordas ou use **Só cor**.
+
+O preenchimento vinculado ao clipe usa a mesma máscara na prévia e na
+exportação. O grafo enquadra a mídia de preenchimento no quadro do clipe,
+compõe o primeiro plano sobre ela e preserva a transparência anterior à
+chave. A referência fica no projeto. Vídeos de preenchimento repetem sem
+áudio, e sua posição temporal segue a mídia original após cortes.
+Na prévia, o clipe com preenchimento usa o original para preservar a
+crominância e o alfa que o proxy H.264 pode perder.
+
+Para usar um bloco editado da timeline, selecione dois blocos sobrepostos
+e use **CK**. O clipe com chave ativa recebe o preenchimento. Se ambos ou
+nenhum estiverem com a chave ativa, recebe o que estiver à frente.
+O projeto guarda o ID do bloco de preenchimento e o instante de entrada
+na origem do clipe com chave. Prévia e exportação leem o trecho aparado,
+a velocidade, a escala e a posição do bloco vinculado. Ele só aparece
+através da máscara, durante seu trecho útil. A mixagem de áudio da
+timeline segue as configurações das próprias faixas.
+
+As alças da prévia mantêm a proporção e usam o canto oposto como apoio.
+O editor aplica posição e escala juntos em uma operação reversível.
+
+Para inserir um vídeo atrás da área recortada, coloque-o na faixa
+inferior e use **Rastrear movimento em outra camada** no clipe de cima.
+O operador define uma região de busca incluindo o deslocamento da tela.
+O worker amostra a cor a 12 quadros por segundo e gera keyframes de
+posição e escala no clipe inferior, dentro do intervalo compartilhado.
+Essa análise local precisa que a região colorida esteja visível.
+Ajuste de perspectiva em quatro cantos e rastreamento após oclusões
+prolongadas não fazem parte deste modo.

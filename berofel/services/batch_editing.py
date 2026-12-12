@@ -262,6 +262,47 @@ def _split_timeline_and_remap_targets(project, ids, at, targets):
         targets[:]=rebuilt
 
 
+def retained_speedup_ranges(speedups, cuts):
+    """Accelerate the surviving source ranges when a cut and speedup overlap."""
+    from bisect import bisect_right
+
+    cuts_by_clip={}
+    for cut in cuts:
+        cuts_by_clip.setdefault(cut['clip_id'],[]).append((cut['a'],cut['b']))
+    for intervals in cuts_by_clip.values():
+        intervals.sort()
+    # Prefix maxima skip all earlier cuts ending at or before the speedup start,
+    # including short ranges nested in a longer cut.
+    ends_by_clip={}
+    for clip_id,intervals in cuts_by_clip.items():
+        latest=float('-inf')
+        ends=[]
+        for _,end in intervals:
+            latest=max(latest,end)
+            ends.append(latest)
+        ends_by_clip[clip_id]=ends
+
+    retained=[]
+    for item in speedups:
+        clip_id=item['clip_id']
+        start,end=item['a'],item['b']
+        intervals=cuts_by_clip.get(clip_id,())
+        index=bisect_right(ends_by_clip.get(clip_id,()),start)
+        while index<len(intervals):
+            cut_start,cut_end=intervals[index]
+            if cut_start>=end:
+                break
+            if start<cut_start:
+                retained.append(dict(item,a=start,b=cut_start))
+            start=max(start,cut_end)
+            if start>=end:
+                break
+            index+=1
+        if start<end:
+            retained.append(dict(item,a=start))
+    return retained
+
+
 def apply_reviewed_speedups(project, originals, targets, findings, *, default_speed=2.0,
                             control=None):
     """Time-compress reviewed voice-free gameplay spans non-destructively.
@@ -308,6 +349,7 @@ def apply_reviewed_speedups(project, originals, targets, findings, *, default_sp
                 continue
             clip=project.clip(target.original_id)
             if (clip is not None and clip.source==original.source and clip.kind==original.kind
+                    and (clip.director_source_id or clip.id)==(original.director_source_id or original.id)
                     and clip.start<=source_start+.001 and clip.end>=source_end-.001):
                 candidates.append((target,clip))
         if len(candidates)!=1:
@@ -337,8 +379,10 @@ def apply_reviewed_speedups(project, originals, targets, findings, *, default_sp
         # Isolate the target interval, keeping separated A/V linked at each edge.
         linked={item.id for item in project.linked_av_members(clip.id)}
         _split_timeline_and_remap_targets(project,linked,end_time,targets)
+        source_occurrence=clip.director_source_id or clip.id
         middle_candidates=[item for item in project.clips if item.track_id==clip.track_id and
             item.source==clip.source and item.kind==clip.kind and
+            (item.director_source_id or item.id)==source_occurrence and
             item.start<=source_start+.001 and item.end>=source_end-.001]
         if len(middle_candidates)!=1:
             rollback('Não foi possível isolar o trecho de gameplay na timeline.')
@@ -349,6 +393,7 @@ def apply_reviewed_speedups(project, originals, targets, findings, *, default_sp
         _split_timeline_and_remap_targets(project,linked,middle_start,targets)
         middle_candidates=[item for item in project.clips if item.track_id==clip.track_id and
             item.source==clip.source and item.kind==clip.kind and
+            (item.director_source_id or item.id)==source_occurrence and
             abs(item.start-source_start)<=.002 and abs(item.end-source_end)<=.002]
         if len(middle_candidates)!=1:
             rollback('A divisão não produziu um bloco único para a aceleração.')
@@ -356,6 +401,7 @@ def apply_reviewed_speedups(project, originals, targets, findings, *, default_sp
         middle=middle_candidates[0]
         old_end=middle.timeline_end
         old_duration=middle.duration
+        old_speed=middle.speed
         if speed<=middle.speed+.001 or not project.set_speed(middle.id,speed):
             rollback('O trecho já está nessa velocidade ou não pode ser alterado.')
             continue
@@ -374,6 +420,12 @@ def apply_reviewed_speedups(project, originals, targets, findings, *, default_sp
                 item.timeline_start=max(0.,round(item.timeline_start-saved,5))
                 project._sync_auto_captions(item)
                 moved.append(item.id)
+        for marker in project.markers:
+            time=float(marker.get('time',0.))
+            if time>=old_end-1e-7:
+                marker['time']=round(time-saved,6)
+            elif time>middle_start:
+                marker['time']=round(middle_start+(time-middle_start)*old_speed/speed,6)
         # Keep the supplied review scopes aligned to the new timeline.
         for index,current in enumerate(targets):
             updated=project.clip(current.original_id)

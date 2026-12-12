@@ -12,10 +12,12 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTextE
 from PySide6.QtCore import Qt
 
 from berofel.services.voice_profiles import VoiceProfileManager
+from berofel.services.voice_intelligence.delivery import PUREC, ReadingDirection, approved_direction
 from berofel.services.multivoice_narration import (
     SCRIPT_FORMAT, ScriptValidationError, DialogueLine, create_script,
     parse_berofel_script, reorder_lines,
 )
+from berofel.services.narration_service import HISS_OPTIONS
 from berofel.core.project import new_id
 
 
@@ -32,8 +34,6 @@ class MultiVoicePanel(QWidget):
         self.voice_profiles = VoiceProfileManager()
         self._profile_sha256: dict[str, str] = {}
         self._profiles_by_id: dict[str, dict] = {}
-        self._forcing_ptbr_backend = False
-        self._ptbr_backend_notice = False
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(8)
@@ -50,13 +50,14 @@ class MultiVoicePanel(QWidget):
             purec_ready = is_ready()
         except (ImportError, OSError, ValueError):
             purec_ready = False
+        self.engine.addItem('Escolha o motor de narração', '__select_engine__')
         self._recommended_ids = set()
         if purec_ready:
             self.engine.addItem('Equilibrado — Pure C INT8 · 6 threads', 'qwen3-tts-purec-int8')
             self.engine.addItem('Turbo — Pure C Mixer · 6 threads', 'qwen3-tts-purec-mixed')
             self._recommended_ids = {'qwen3-tts-purec-int8', 'qwen3-tts-purec-mixed'}
-            self.engine.setItemData(1, 'API instalada: qwen3-tts-purec-mixed (variante mista)',
-                                    Qt.ItemDataRole.ToolTipRole)
+            self.engine.setItemData(self.engine.findData('qwen3-tts-purec-mixed'),
+                                    'Talker INT8 e Code Predictor INT4', Qt.ItemDataRole.ToolTipRole)
         self.engine.insertSeparator(self.engine.count())
         for engine_id, label, ready_fn in (
             ('qwen3-tts-local', 'Outros perfis · Original — Qwen3 Base', None),
@@ -73,9 +74,11 @@ class MultiVoicePanel(QWidget):
             if available:
                 self.engine.addItem(label, engine_id)
         saved_engine = self._settings().value('narration/multivoice_engine',
-                                               'qwen3-tts-local')
+                                               ('qwen3-tts-purec-mixed' if purec_ready
+                                                else '__select_engine__'))
         idx = self.engine.findData(saved_engine)
-        self.engine.setCurrentIndex(idx if idx >= 0 else (0 if purec_ready else self.engine.count()-1))
+        self.engine.setCurrentIndex(idx if idx >= 0 else
+            self.engine.findData('__select_engine__'))
         self.engine.currentIndexChanged.connect(self._save_engine)
         engine_row.addWidget(self.engine, 1)
         root.addWidget(engine_box)
@@ -85,6 +88,35 @@ class MultiVoicePanel(QWidget):
         root.addWidget(self.engine_note)
         self.engine.currentIndexChanged.connect(self._update_engine_note)
         self.engine.currentIndexChanged.connect(self._ensure_ptbr_engine)
+
+        self.reading_mode = QComboBox()
+        self.reading_mode.addItem('Leitura padrão', 'classic')
+        self.reading_mode.addItem('Leitura contínua', 'continuous')
+        self.reading_mode.addItem('Leitura contínua com guia de atuação', 'guided')
+        self.reading_mode.setToolTip(
+            'Na leitura contínua, a pausa inclui o silêncio já gravado. Com guia, cada voz usa a guia aprovada ou a própria referência com transcrição conferida.')
+        self.sampling = QComboBox()
+        self.sampling.addItem('Amostragem padrão do Qwen', 'steady')
+        self.sampling.addItem('Naturalidade experimental', 'natural')
+        self.sampling.setToolTip('Varia a escolha dos códigos de fala; compare com o mesmo roteiro e motor.')
+        self.hiss_mode = QComboBox()
+        for label, value in HISS_OPTIONS:
+            self.hiss_mode.addItem(label, value)
+        self.hiss_mode.setToolTip(
+            'Procura fundo agudo estacionário em cada fala Pure C. Trechos curtos podem '
+            'não fornecer evidência; nesse caso o WAV permanece intacto.')
+        settings = self._settings()
+        for combo, key, default in (
+                (self.reading_mode, 'multivoice_reading', 'classic'),
+                (self.sampling, 'multivoice_sampling', settings.value('narration/sampling_profile', 'steady')),
+                (self.hiss_mode, 'multivoice_hiss', 'off')):
+            combo.setCurrentIndex(max(0, combo.findData(settings.value('narration/' + key, default))))
+            combo.currentIndexChanged.connect(
+                lambda _index, widget=combo, setting_key=key:
+                    self._settings().setValue('narration/' + setting_key, widget.currentData()))
+            root.addWidget(combo)
+        self.engine.currentIndexChanged.connect(self._reading_controls)
+        self._reading_controls()
 
         self.pause = QSpinBox()
         self.pause.setRange(0, 60_000)
@@ -113,9 +145,18 @@ class MultiVoicePanel(QWidget):
         source_row.addWidget(self.validate_button)
         root.addLayout(source_row)
         self.script_text = QTextEdit()
+        self.script_text.setObjectName('multivoiceScriptEditor')
         self.script_text.setAcceptRichText(False)
         self.script_text.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.script_text.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # QTextEdit's document can retain a default foreground when the app
+        # stylesheet is applied after widget construction.  Set the editor
+        # colors locally so pasted/imported text remains visible in dark mode.
+        self.script_text.setStyleSheet(
+            'QTextEdit#multivoiceScriptEditor{color:#eef0f3;background:#121519;'
+            'selection-background-color:#653c21;border:1px solid #494e56;'
+            'border-radius:4px;padding:4px;}'
+        )
         self.script_text.setPlaceholderText(
             f'{SCRIPT_FORMAT}\n[001 | V1]\nPrimeira fala.\n[002 | V2]\nSegunda fala.')
         self.script_text.setMinimumHeight(170)
@@ -190,6 +231,12 @@ class MultiVoicePanel(QWidget):
 
     def _save_engine(self, *_):
         self._settings().setValue('narration/multivoice_engine', self.engine.currentData())
+
+    def _reading_controls(self, *_):
+        engine = self.engine.currentData()
+        self.reading_mode.setVisible(engine in PUREC)
+        self.hiss_mode.setVisible(engine in PUREC)
+        self.sampling.setVisible(engine in (*PUREC, 'qwen3-tts-local'))
 
     def refresh_profiles(self):
         selected = {voice_id: combo.currentData()
@@ -267,23 +314,17 @@ class MultiVoicePanel(QWidget):
             for profile_id in profile_ids)
 
     def _ensure_ptbr_engine(self, *_):
-        """Do not silently replace an explicitly selected Pure C speed profile."""
-        if self._forcing_ptbr_backend or not self._ptbr_profile_selected():
+        """Preserve selection and report PT-BR backends without validation."""
+        if not self._ptbr_profile_selected():
             return
         engine = self.engine.currentData()
         if engine in ('qwen3-tts-local', 'qwen3-tts-purec-mixed', 'qwen3-tts-purec-int8'):
             return
-        index = self.engine.findData('qwen3-tts-local')
-        if index < 0:
+        if engine == '__select_engine__':
             return
-        self._forcing_ptbr_backend = True
-        try:
-            self._ptbr_backend_notice = True
-            self.engine.setCurrentIndex(index)
-            self.status.setText(
-                'Este perfil ainda não foi validado para PT-BR; selecionado Original Qwen3 Base.')
-        finally:
-            self._forcing_ptbr_backend = False
+        self.status.setText(
+            'Este motor ainda não foi validado para PT-BR. A seleção foi preservada; '
+            'a geração será bloqueada até escolher um motor compatível.')
 
     def _update_engine_note(self, *_):
         if not hasattr(self, 'engine_note'):
@@ -316,10 +357,14 @@ class MultiVoicePanel(QWidget):
             for voice_ids in voices_by_profile.values() if len(voice_ids) > 1), [])
         notes = []
         engine_id = str(self.engine.currentData() or '')
-        if self._ptbr_backend_notice and self._ptbr_profile_selected():
+        if engine_id == '__select_engine__':
+            notes.append('Escolha um motor para gerar. Pure C é o padrão quando está instalado; '
+                         'Original Qwen3 Base permanece como opção manual.')
+        if (engine_id in ('qwen3-tts-native-q4', 'qwen3-tts-native-q4-balanced') and
+                self._ptbr_profile_selected()):
             notes.append(
-                'PT-BR: Original Qwen3 Base selecionado para condicionar a clonagem '
-                'com a gravação e a transcrição de cada perfil.')
+                'Este backend ainda não foi validado para PT-BR. Escolha Original manualmente '
+                'ou use um dos perfis Pure C identificados como compatíveis.')
         if self._ptbr_profile_selected() and engine_id in (
                 'qwen3-tts-purec-mixed', 'qwen3-tts-purec-int8'):
             notes.append(
@@ -396,6 +441,8 @@ class MultiVoicePanel(QWidget):
                                           sorted(voice_totals.items(), key=lambda item: int(item[0][1:]))))
 
     def build_script(self, title: str = 'Roteiro multivozes', timeline_start: float = 0.0):
+        if self.engine.currentData() in (None, '', '__select_engine__'):
+            raise ValueError('Escolha manualmente o motor de narração antes de gerar o roteiro.')
         assignments = {}
         for voice_id, combo in self.assignments.items():
             profile_id = combo.currentData()
@@ -403,9 +450,23 @@ class MultiVoicePanel(QWidget):
                 continue
             profile = self.voice_profiles.get(profile_id)
             assignments[voice_id] = {'profile_id': profile_id, 'display_name': profile['name']}
-        return create_script(self.script_text.toPlainText(), assignments,
-                             str(self.engine.currentData()), title=title,
-                             pause_ms=self.pause.value(), timeline_start=timeline_start)
+        script = create_script(self.script_text.toPlainText(), assignments,
+                               str(self.engine.currentData()), title=title,
+                               pause_ms=self.pause.value(), timeline_start=timeline_start)
+        if script.engine_id in PUREC:
+            script.reading_mode = self.reading_mode.currentData()
+            script.hiss_mode = self.hiss_mode.currentData()
+        if script.engine_id in (*PUREC, 'qwen3-tts-local'):
+            script.sampling_profile = self.sampling.currentData()
+        for profile_id in {item['profile_id'] for item in script.voices.values()}:
+            profile = self.voice_profiles.get(profile_id)
+            if profile.get('sample_sha256'):
+                direction = approved_direction(
+                    self.voice_profiles, profile, script.engine_id,
+                    profile.get('language', 'portuguese'))
+                if direction != ReadingDirection():
+                    script.directions[profile_id] = direction
+        return script
 
     def generate(self):
         try:
@@ -598,8 +659,19 @@ class MultiVoicePanel(QWidget):
         for button in (self.add_line_button, self.remove_line_button,
                        self.move_up_button, self.move_down_button):
             button.setEnabled(True)
+        reading = getattr(self, 'reading_mode', None)
+        sampling = getattr(self, 'sampling', None)
+        details = ''
+        if reading is not None:
+            index = reading.findData(script.reading_mode)
+            details += ' · ' + (reading.itemText(index) if index >= 0 else script.reading_mode)
+        if sampling is not None:
+            index = sampling.findData(script.sampling_profile)
+            details += ' · ' + (sampling.itemText(index) if index >= 0 else script.sampling_profile)
+        if getattr(script, 'hiss_mode', 'off') != 'off':
+            details += f' · Chiado {script.hiss_mode}'
         self.summary.setText(f'{len(script.lines)} falas · roteiro {script.id[:8]} · '
-                             f'{script.engine_id}')
+                             f'{script.engine_id}{details}')
 
     def restore_project_scripts(self, scripts, project_path: str):
         from berofel.services.multivoice_narration import load_script_checkpoint, MultiVoiceScript

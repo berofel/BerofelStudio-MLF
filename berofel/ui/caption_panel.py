@@ -6,12 +6,8 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QColorDialog, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QPushButton, QVBoxLayout, QWidget,
-    QScrollArea, QGridLayout, QCheckBox,
+    QScrollArea, QGridLayout, QCheckBox, QSpinBox, QTextEdit,
 )
-
-from .wheel_controls import WheelGuardSpinBox as QSpinBox
-from .wheel_controls import WheelGuardComboBox
-from PySide6.QtWidgets import QTextEdit
 
 from berofel.services.transcript_proofing import (apply_suggestion,
     load_pt_br_dictionary, project_approved_words, spelling_suggestions)
@@ -64,7 +60,7 @@ class CaptionPanel(QWidget):
 
         root.addWidget(self._section_heading('1 · Presets'))
 
-        self.preset = WheelGuardComboBox()
+        self.preset = QComboBox()
         self.preset.setObjectName('captionPreset')
         self.preset.addItem('Escolha um estilo')
         for name, family, size, color, stroke, width in CAPTION_PRESETS:
@@ -164,7 +160,7 @@ class CaptionPanel(QWidget):
         style_heading.setObjectName('captionStyleHeading')
         root.addWidget(style_heading)
 
-        self.font_family = WheelGuardComboBox()
+        self.font_family = QComboBox()
         self.font_family.setObjectName('captionFontFamily')
         self.font_family.addItems(['Arial', 'Calibri', 'Segoe UI', 'Verdana', 'Georgia'])
         self.font_family.currentTextChanged.connect(
@@ -212,12 +208,12 @@ class CaptionPanel(QWidget):
             lambda value: self._change('stroke_width', value))
         root.addWidget(self._labeled('Contorno', self.stroke_width))
 
-        self.font_weight=WheelGuardComboBox();self.font_weight.setObjectName('captionFontWeight')
+        self.font_weight=QComboBox();self.font_weight.setObjectName('captionFontWeight')
         self.font_weight.addItem('Negrito','bold');self.font_weight.addItem('Normal','normal')
         self.font_weight.currentIndexChanged.connect(
             lambda _:self._change('font_weight',self.font_weight.currentData()))
         root.addWidget(self._labeled('Peso',self.font_weight))
-        self.text_alignment=WheelGuardComboBox();self.text_alignment.setObjectName('captionAlignment')
+        self.text_alignment=QComboBox();self.text_alignment.setObjectName('captionAlignment')
         for label,value in (('Centralizado','center'),('Esquerda','left'),('Direita','right')):
             self.text_alignment.addItem(label,value)
         self.text_alignment.currentIndexChanged.connect(

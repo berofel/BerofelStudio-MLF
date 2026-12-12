@@ -1,7 +1,9 @@
 """Local-reference transcription and PT-BR clone-conditioning safeguards."""
 from __future__ import annotations
 
+from array import array
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 import wave
@@ -40,14 +42,56 @@ class CloneConditioningTests(unittest.TestCase):
 
     def test_ptbr_original_rejects_unreviewed_asr_draft(self):
         with self.assertRaisesRegex(ValueError,'ainda não foi confirmada'):
-            validate_clone_conditioning(self._request(text='rascunho Whisper'))
+            validate_clone_conditioning(self._request(text='rascunho Parakeet'))
 
     def test_non_portuguese_fast_backend_is_unaffected(self):
         validate_clone_conditioning(self._request(
             'qwen3-tts-purec-int8', language='english'))
 
+    def test_purec_style_transfer_requires_reviewed_parakeet_transcript(self):
+        request = NarrationRequest(
+            text='fala de teste', voice='voice.wav', engine='qwen3-tts-purec-int8',
+            emotion_by_example=True)
+        with self.assertRaisesRegex(ValueError, 'Parakeet'):
+            validate_clone_conditioning(request)
+        with self.assertRaisesRegex(ValueError, 'Confirme'):
+            validate_clone_conditioning(NarrationRequest(
+                text='fala de teste', voice='voice.wav', engine='qwen3-tts-purec-int8',
+                reference_text='texto transcrito pelo Parakeet',
+                emotion_by_example=True))
+        validate_clone_conditioning(NarrationRequest(
+            text='fala de teste', voice='voice.wav', engine='qwen3-tts-purec-int8',
+            reference_text='texto conferido pelo usuário',
+            reference_text_reviewed=True, emotion_by_example=True))
+
+    def test_emotional_reference_mode_rejects_non_purec_backend(self):
+        with self.assertRaisesRegex(ValueError, 'Pure C'):
+            validate_clone_conditioning(NarrationRequest(
+                text='fala de teste', voice='voice.wav', engine='qwen3-tts-local',
+                language='english', reference_text='reviewed',
+                reference_text_reviewed=True, emotion_by_example=True))
+
 
 class VoiceReferenceTranscriptionTests(unittest.TestCase):
+    def test_director_microphone_native_stereo_float_is_valid_pcm(self):
+        from berofel.services.voice_reference_transcription import write_microphone_wav
+        capture=array('f',(1.2,-.5,float('nan'),float('inf'))*400).tobytes()+b'\0'
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'captura.wav'
+            write_microphone_wav(path,capture,8000,2,'Float')
+            with wave.open(str(path),'rb') as source:
+                self.assertEqual((source.getnchannels(),source.getsampwidth(),source.getframerate(),
+                                  source.getnframes()),(2,2,8000,800))
+                self.assertEqual(struct.unpack('<4h',source.readframes(2)),(32767,-16384,0,0))
+
+    def test_director_microphone_short_buffer_is_rejected_before_writing(self):
+        from berofel.services.voice_reference_transcription import write_microphone_wav
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'captura.wav'
+            with self.assertRaisesRegex(ValueError,'suficiente'):
+                write_microphone_wav(path,b'\0'*100,48000,1,'Int16')
+            self.assertFalse(path.exists())
+
     def test_transcribes_selected_window_offline_and_marks_text_for_review(self):
         from berofel.services.voice_reference_transcription import transcribe_voice_reference
 

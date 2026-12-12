@@ -4,10 +4,12 @@ Elementos podem ocupar qualquer camada. Clips sobrepostos NA MESMA camada
 sao exibidos em sublinhas automaticas para nunca se esconderem no editor.
 """
 from __future__ import annotations
+import math
 from pathlib import Path
-from berofel.core.editing import snap_time
+from berofel.core.editing import snap_time, TRANSITION_MIME, TRANSITION_STYLES
 from berofel.core.motion import ANIMATABLE, value_at
 from berofel.services.timeline_visuals import TimelineVisualCache
+from berofel.services.director_timeline import DIRECTOR_MIME
 
 from PySide6.QtCore import Qt, Signal, QRectF, QMimeData, QUrl, QPoint, QPointF, QTimer
 from PySide6.QtGui import QColor, QBrush, QPen, QFont, QFontMetrics, QDrag, QPainter, QPixmap, QPolygonF
@@ -15,12 +17,30 @@ from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
     QScrollArea, QFrame, QGraphicsView, QGraphicsScene,
     QGraphicsRectItem, QGraphicsSimpleTextItem, QGraphicsLineItem,
-    QInputDialog, QMenu, QToolButton
+    QApplication, QInputDialog, QMenu, QToolButton
 )
 
 BG = '#15181d'
 TRACK_BG = '#1e2228'
 BORDER = '#3a4048'
+RULER_HEIGHT = 36
+TIMELINE_MAX_ZOOM = 5000.
+
+
+def ruler_step_ms(pixels_per_second, label_width):
+    target_ms = 1000 * label_width / max(.001, pixels_per_second)
+    steps = (1,2,5,10,20,50,100,200,500,1000,2000,5000,10000,15000,30000,
+             60000,120000,300000,600000,900000,1800000,3600000)
+    return next((step for step in steps if step >= target_ms),
+                3600000 * max(1,math.ceil(target_ms/3600000)))
+
+
+def ruler_label(milliseconds, step):
+    total_seconds, fraction = divmod(milliseconds,1000)
+    hours, seconds = divmod(total_seconds,3600)
+    minutes, seconds = divmod(seconds,60)
+    clock=f'{hours:02d}:{minutes:02d}:{seconds:02d}' if hours else f'{minutes:02d}:{seconds:02d}'
+    return f'{clock}.{fraction:03d}' if step<1000 else clock
 COLORS = {
     'video': ('#26598d','#4b9de1'),
     'audio': ('#1e6c61','#39b99f'),
@@ -123,20 +143,28 @@ def audio_fade_handle_points(clip,pps,width,height):
 def allocate_lanes(clips):
     """Interval partitioning: gera menor numero de subfaixas visiveis."""
     ends = []
+    lane_tail = []
     output = {}
     for c in sorted(clips, key=lambda x:(x.timeline_start, x.timeline_end, x.id)):
-        found = next((i for i, end in enumerate(ends) if c.timeline_start >= end - 1e-7), None)
+        left_id=getattr(c,'placed_transition',{}).get('left_id')
+        adjacent=output.get(left_id)
+        if adjacent is not None and lane_tail[adjacent]==left_id:
+            found=adjacent
+        else:
+            found = next((i for i, end in enumerate(ends) if c.timeline_start >= end - 1e-7), None)
         if found is None:
             found = len(ends)
             ends.append(c.timeline_end)
+            lane_tail.append(c.id)
         else:
-            ends[found] = c.timeline_end
+            ends[found] = max(ends[found],c.timeline_end)
+            lane_tail[found]=c.id
         output[c.id] = found
     return output, max(1, len(ends))
 
 
 class ClipGraphics(QGraphicsRectItem):
-    def __init__(self, clip, x, y, w, h, pps=21, visual_cache=None):
+    def __init__(self, clip, x, y, w, h, pps=21, visual_cache=None, chroma_role=''):
         super().__init__(QRectF(0,0,max(4,w),h))
         self.clip_id = clip.id
         self.clip = clip
@@ -157,6 +185,7 @@ class ClipGraphics(QGraphicsRectItem):
                  f'Empilhamento nesta camada: {clip.stack_order}\n'
                  f'Velocidade: {clip.speed:g}× | Keyframes: {sum(map(len,clip.keyframes.values()))}\n'
                  f'Grupo: {clip.group_id[:8] if clip.group_id else "livre"}\n')
+        if chroma_role:tooltip+=f'Chroma Key: {chroma_role}\n'
         if clip.keyframes.get('volume'):
             tooltip+='Automação de volume em dourado · arraste os pontos para editar.\n'
         if clip.keyframes:
@@ -171,6 +200,7 @@ class ClipGraphics(QGraphicsRectItem):
         text.setBrush(QBrush(QColor('#ffffff')))
         text.setFont(QFont('Segoe UI',9))
         label = f'{icon}  {clip.title or clip.kind}'
+        if chroma_role:label=f'CK · {label}'
         fm = QFontMetrics(text.font())
         if w >= 40:
             text.setText(fm.elidedText(label,Qt.TextElideMode.ElideRight,max(12,int(w-13))))
@@ -285,6 +315,8 @@ class TimelineView(QGraphicsView):
     split_requested = Signal(str,float)
     slide_requested = Signal(str,float)
     media_dropped = Signal(str,str,float)
+    transition_dropped = Signal(str,str,float,str)
+    director_dropped = Signal(str,str,float)
     mode_changed = Signal(bool)
     play_toggle_requested = Signal()
     context_action_requested = Signal(str,object)
@@ -299,6 +331,7 @@ class TimelineView(QGraphicsView):
         super().__init__(parent)
         self.scene_ = QGraphicsScene(self)
         self.setScene(self.scene_)
+        self.setAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignTop)
         self.horizontalScrollBar().setObjectName('timelineHorizontalScrollBar')
         self.verticalScrollBar().setObjectName('timelineVerticalScrollBar')
         self.setBackgroundBrush(QColor(BG))
@@ -321,6 +354,8 @@ class TimelineView(QGraphicsView):
         self.snap_px = 12
         self._markers = []
         self._drag = None
+        self._empty_press = None
+        self._transition_press = None
         self._width = 2000
         self.scene_.selectionChanged.connect(self._selection)
         self.visual_cache=TimelineVisualCache()
@@ -340,9 +375,11 @@ class TimelineView(QGraphicsView):
         self.rebuild(selected)
 
     def rebuild(self,selected=()):
+        self.cancel_drag()
+        self.items_by_id.clear()
+        self.playhead=None
         self.scene_.blockSignals(True)
         self.scene_.clear()
-        self.items_by_id.clear()
         self.row_geom.clear()
         if self.project is None:
             self._width=0
@@ -354,33 +391,18 @@ class TimelineView(QGraphicsView):
             self._selection()
             return
         sec_w = self.pps
+        chroma_links=self.project.chroma_fill_links()
+        chroma_fills={fill.id for fill in chroma_links.values()}
         scene_length = max(35., self.project.duration+10.)
         self._width = max(900,int(scene_length * sec_w))
-        # grade vertical por segundos
-        max_seconds = int(scene_length)+1
-        tick = 1 if self.pps >= 28 else (2 if self.pps >= 16 else 5)
-        # Limita itens de cena em gravações longas (1h20 = milhares de marcas).
-        # Os segundos continuam acessíveis pelo zoom; não estoura a GUI.
-        while scene_length / tick > 950:
-            tick *= 2
-        for sec in range(0,max_seconds,tick):
-            x=sec*sec_w
-            line = self.scene_.addLine(x,32,x,4000,QPen(QColor('#30353c'),.5))
-            line.setZValue(-2)
-            label = self.scene_.addSimpleText(f'{sec//60:02d}:{sec%60:02d}')
-            label.setBrush(QColor('#9caec6'))
-            label.setPos(x+2,5)
         self._markers=[]
         for marker in self.project.markers:
             mx=marker['time']*sec_w
             if mx>self._width:continue
             shaft=self.scene_.addLine(mx,29,mx,4000,QPen(QColor('#f6a967'),1,Qt.PenStyle.DashLine))
             shaft.setZValue(60)
-            flag=self.scene_.addRect(QRectF(mx-4,21,9,9),QPen(QColor('#f6a967')),QBrush(QColor('#f6a967')))
-            flag.setToolTip(marker.get('label','Marcador'))
-            flag.setZValue(61)
-            self._markers.append(flag)
-        y=36
+            self._markers.append(mx)
+        y=RULER_HEIGHT
         for track in self.project.tracks:
             clips=[c for c in self.project.clips if c.track_id==track.id]
             lanes,count=allocate_lanes(clips)
@@ -394,13 +416,25 @@ class TimelineView(QGraphicsView):
                 ln=self.scene_.addLine(0,y+k*56,self._width,y+k*56,QPen(QColor('#334760'),.5))
                 ln.setZValue(-2)
             for clip in clips:
+                role=('recorte vinculado' if clip.id in chroma_links else
+                      'bloco de preenchimento' if clip.id in chroma_fills else '')
                 item=ClipGraphics(clip,clip.timeline_start*sec_w,
-                    y+6+56*lanes[clip.id],clip.duration*sec_w,44,sec_w,self.visual_cache)
+                    y+6+56*lanes[clip.id],clip.duration*sec_w,44,sec_w,self.visual_cache,role)
                 if track.locked:
                     item.setOpacity(.62)
                 self.scene_.addItem(item)
                 item.setSelected(clip.id in selected)
                 self.items_by_id[clip.id]=item
+                if clip.placed_transition:
+                    effect=clip.placed_transition
+                    badge=QGraphicsRectItem(QRectF(0,0,min(item.rect().width(),
+                        max(18.,float(effect['duration'])*sec_w)),12),item)
+                    badge.setBrush(QColor('#a05119'))
+                    badge.setPen(QPen(QColor('#ffb16e')))
+                    badge.setZValue(200)
+                    badge.setData(5,clip.id)
+                    badge.setToolTip(TRANSITION_STYLES.get(effect['style'],'Transição')+
+                                     ' · arraste para reposicionar')
             y += height
         self.playhead=self.scene_.addLine(0,0,0,y,QPen(QColor('#ff8126'),1.8))
         self.playhead.setZValue(100)
@@ -422,6 +456,49 @@ class TimelineView(QGraphicsView):
     def set_cursor(self,at:float):
         self.cursor_time=max(0.,at)
         self._position_playhead()
+        self.viewport().update()
+
+    def drawForeground(self,painter,rect):
+        super().drawForeground(painter,rect)
+        if self.project is None:
+            return
+        width=self.viewport().width()
+        offset=self.mapToScene(QPoint(0,0)).x()
+        metrics=painter.fontMetrics()
+        last_visible_ms=round(1000*(offset+width)/self.pps)
+        sample=ruler_label(last_visible_ms,1000)
+        step=ruler_step_ms(self.pps,metrics.horizontalAdvance(sample)+14)
+        if step<1000:
+            sample=ruler_label(last_visible_ms,1)
+            step=ruler_step_ms(self.pps,metrics.horizontalAdvance(sample)+14)
+        first=max(0,math.ceil(offset*1000/(self.pps*step)))
+        last=int((offset+width)*1000/(self.pps*step))
+        painter.save()
+        painter.resetTransform()
+        painter.fillRect(0,0,width,RULER_HEIGHT,QColor('#111924'))
+        painter.setPen(QColor('#526079'))
+        painter.drawLine(0,RULER_HEIGHT-1,width,RULER_HEIGHT-1)
+        for index in range(first,last+1):
+            milliseconds=index*step
+            x=round(milliseconds*self.pps/1000-offset)
+            painter.setPen(QColor('#526079'))
+            painter.drawLine(x,22,x,RULER_HEIGHT-1)
+            label=ruler_label(milliseconds,step)
+            if x+4+metrics.horizontalAdvance(label)<=width:
+                painter.setPen(QColor('#c2cde0'))
+                painter.drawText(x+4,17,label)
+        for marker in self._markers:
+            x=round(marker-offset)
+            if 0<=x<width:
+                painter.fillRect(x-3,25,7,10,QColor('#f6a967'))
+        x=round(self.cursor_time*self.pps-offset)
+        if 0<=x<width:
+            painter.fillRect(x-1,19,3,RULER_HEIGHT-19,QColor('#ff8126'))
+        painter.restore()
+
+    def scrollContentsBy(self,dx,dy):
+        super().scrollContentsBy(dx,dy)
+        self.viewport().update()
 
     def selected_ids(self):
         return [cid for cid, item in self.items_by_id.items() if item.isSelected()]
@@ -434,10 +511,12 @@ class TimelineView(QGraphicsView):
         self.selected_changed.emit(self.selected_ids())
 
     def _clip_at(self, point):
-        item=self.scene_.itemAt(point,self.transform())
-        while item is not None and not isinstance(item,ClipGraphics):
-            item=item.parentItem()
-        return item if isinstance(item,ClipGraphics) else None
+        for item in self.scene_.items(point):
+            while item is not None and not isinstance(item,ClipGraphics):
+                item=item.parentItem()
+            if item is not None:
+                return item
+        return None
 
     def _row_at(self,y):
         for tid,(row_y,height) in self.row_geom.items():
@@ -479,15 +558,25 @@ class TimelineView(QGraphicsView):
     def mousePressEvent(self,event):
         point=self.mapToScene(event.position().toPoint())
         if event.button()==Qt.MouseButton.LeftButton:
-            if point.y() < 33:
+            self._empty_press=None
+            self._transition_press=None
+            if event.position().y()<RULER_HEIGHT:
                 self.set_cursor(point.x()/self.pps)
                 self.seek_requested.emit(self.cursor_time)
                 event.accept(); return
+            top=self.scene_.itemAt(point,self.transform())
+            if top and top.data(5):
+                self._transition_press=(str(top.data(5)),event.position())
+                event.accept();return
             item=self._clip_at(point)
+            if item is None and not event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                self._empty_press=event.position().toPoint()
             if item and self.blade_mode:
                 self.split_requested.emit(item.clip_id,max(0.,point.x()/self.pps))
                 event.accept(); return
             if item:
+                if item.isSelected():
+                    self._selection()
                 c=self.project.clip(item.clip_id) if self.project else None
                 if c and self.project.track_is_editable(c.track_id):
                     local_x=point.x()-item.scenePos().x()
@@ -554,6 +643,19 @@ class TimelineView(QGraphicsView):
                     self.project.track_is_editable(self.project.clip(cid).track_id)}
 
     def mouseMoveEvent(self,event):
+        if self._transition_press and event.buttons() & Qt.MouseButton.LeftButton:
+            clip_id, origin=self._transition_press
+            if (event.position()-origin).manhattanLength()>=QApplication.startDragDistance():
+                self._transition_press=None
+                clip=self.project.clip(clip_id)
+                if clip and clip.placed_transition:
+                    mime=QMimeData()
+                    mime.setData(TRANSITION_MIME,clip.placed_transition['style'].encode('ascii'))
+                    mime.setData(TRANSITION_MIME+'-owner',clip_id.encode('utf-8'))
+                    drag=QDrag(self.viewport())
+                    drag.setMimeData(mime)
+                    drag.exec(Qt.DropAction.MoveAction)
+            event.accept();return
         if self._drag and event.buttons() & Qt.MouseButton.LeftButton:
             pt=self.mapToScene(event.position().toPoint())
             drag=self._drag
@@ -629,26 +731,46 @@ class TimelineView(QGraphicsView):
                 event.accept();return
         super().mouseMoveEvent(event)
 
+    def cancel_drag(self):
+        drag,self._drag=self._drag,None
+        self._empty_press=None
+        self._transition_press=None
+        if not drag:
+            return
+        mode=drag['mode']
+        if mode=='volume':
+            drag['key'].update(t=drag['orig_t'],value=drag['orig_value'])
+        elif mode=='keyframe_time':
+            drag['key']['t']=drag['original']
+        elif mode=='fade':
+            setattr(drag['item'].clip,drag['field'],drag['original'])
+
     def mouseReleaseEvent(self,event):
+        self._transition_press=None
+        empty_press=self._empty_press
+        self._empty_press=None
         drag=self._drag
         self._drag=None
         if drag and drag['mode']=='volume' and event.button()==Qt.MouseButton.LeftButton:
             drag['key']['t']=drag['orig_t'];drag['key']['value']=drag['orig_value']
+            drag['item'].update()
             if abs(drag['new_t']-drag['orig_t'])>1e-4 or abs(drag['new_value']-drag['orig_value'])>1e-3:
                 self.volume_keyframe_changed.emit(drag['id'],drag['orig_t'],
                     drag['new_t'],drag['new_value'])
-            drag['item'].update();event.accept();return
+            event.accept();return
         if drag and drag['mode']=='fade' and event.button()==Qt.MouseButton.LeftButton:
             setattr(drag['item'].clip,drag['field'],drag['original'])
+            drag['item'].update()
             if abs(drag['new_value']-drag['original'])>1e-4:
                 self.audio_fade_changed.emit(drag['id'],drag['field'],drag['new_value'])
-            drag['item'].update();event.accept();return
+            event.accept();return
         if drag and drag['mode']=='keyframe_time' and event.button()==Qt.MouseButton.LeftButton:
             drag['key']['t']=drag['original']
+            drag['item'].update()
             if abs(drag['new_time']-drag['original'])>1e-4:
                 self.keyframe_time_changed.emit(drag['id'],drag['field'],
                     drag['original'],drag['new_time'])
-            drag['item'].update();event.accept();return
+            event.accept();return
         if drag and drag.get('changed') and event.button()==Qt.MouseButton.LeftButton:
             item=drag['item']
             if drag['mode']=='slide':
@@ -675,27 +797,38 @@ class TimelineView(QGraphicsView):
                 self.trim_requested.emit(drag['id'],'right',max(0,right))
             event.accept();return
         super().mouseReleaseEvent(event)
+        if (empty_press is not None and event.button()==Qt.MouseButton.LeftButton and
+                (event.position().toPoint()-empty_press).manhattanLength()<5):
+            self.set_cursor(self.mapToScene(event.position().toPoint()).x()/self.pps)
+            self.seek_requested.emit(self.cursor_time)
 
     def mouseDoubleClickEvent(self,event):
         point=self.mapToScene(event.position().toPoint())
+        badge=self.scene_.itemAt(point,self.transform())
+        clip=self.project.clip(str(badge.data(5))) if self.project and badge and badge.data(5) else None
+        if clip and clip.placed_transition and event.position().y()>=RULER_HEIGHT:
+            effect=clip.placed_transition
+            self.transition_dropped.emit(effect['style'],clip.track_id,effect['cut_time'],clip.id)
+            self._transition_press=None
+            event.accept()
+            return
         self.set_cursor(point.x()/self.pps)
         self.seek_requested.emit(self.cursor_time)
         event.accept()
 
-    def zoom(self, factor, selected=(), anchor_x=None):
-        # Preserve the time under the pointer (wheel) or viewport center
-        # (toolbar buttons) while the scene width is rebuilt.
-        viewport_x=(self.viewport().width()//2 if anchor_x is None
-                    else max(0,min(self.viewport().width(),int(anchor_x))))
+    def zoom(self, factor, selected=()):
+        # Preserve the time at the viewport center while rebuilding the scene.
+        viewport_x=self.viewport().width()//2
         anchor_y=self.viewport().height()//2
         anchor_time=self.mapToScene(QPoint(viewport_x,anchor_y)).x()/max(.001,self.pps)
-        self.pps=max(3.0,min(180.,self.pps*factor))
+        max_zoom=min(TIMELINE_MAX_ZOOM,1_000_000_000/max(35.,self.project.duration+10.)) if self.project else TIMELINE_MAX_ZOOM
+        self.pps=max(.2,min(max_zoom,self.pps*factor))
         self.rebuild(selected or self.selected_ids())
         self.horizontalScrollBar().setValue(round(anchor_time*self.pps-viewport_x))
 
     def zoom_to_fit(self):
         if self.project:
-            self.pps=max(3.,min(120.,(self.viewport().width()-24)/max(4.,self.project.duration+3)))
+            self.pps=max(.2,min(120.,(self.viewport().width()-24)/max(4.,self.project.duration+3)))
             self.rebuild(self.selected_ids())
 
     def reveal_time_range(self,start,end=None,margin_fraction=.08):
@@ -736,6 +869,7 @@ class TimelineView(QGraphicsView):
                 'clip_id':str(item.clip_id),
                 'selected_ids':tuple(self.selected_ids()),
             }
+            split_at=point.x()/self.pps
             keyframe_at=None
             clip=self.project.clip(item.clip_id) if self.project else None
             if clip:
@@ -783,17 +917,19 @@ class TimelineView(QGraphicsView):
                 'separate_audio':menu.addAction('Separar áudio da imagem'),
                 'group':menu.addAction('Agrupar clipes selecionados'),
                 'ungroup':menu.addAction('Desagrupar clipes'),
+                'chroma_link':menu.addAction('Vincular seleção ao Chroma Key  ·  Ctrl+Shift+K'),
+                'close_gaps':menu.addAction('Fechar lacunas da seleção  ·  Shift+J'),
             }
             chosen=menu.exec(event.globalPos())
             if delete_keyframe is not None and chosen==delete_keyframe:
-                self.keyframe_delete_requested.emit(item.clip_id,*keyframe_at)
+                self.keyframe_delete_requested.emit(context_target['clip_id'],*keyframe_at)
                 event.accept();return
             if delete_volume is not None and chosen==delete_volume:
-                self.volume_keyframe_delete_requested.emit(item.clip_id,key_at)
+                self.volume_keyframe_delete_requested.emit(context_target['clip_id'],key_at)
                 event.accept();return
             action=next((name for name,act in actions.items() if act==chosen),None)
             if action:
-                if action=='split':self.split_requested.emit(item.clip_id,point.x()/self.pps)
+                if action=='split':self.split_requested.emit(context_target['clip_id'],split_at)
                 else:self.context_action_requested.emit(action,context_target)
         else:
             add=menu.addAction('Adicionar marcador aqui [M]')
@@ -801,30 +937,6 @@ class TimelineView(QGraphicsView):
             if chosen==add:
                 self.set_cursor(max(0,point.x()/self.pps))
                 self.context_action_requested.emit('marker',{'clip_id':'','selected_ids':()})
-        event.accept()
-
-    def wheelEvent(self,event):
-        self.scroll_from_wheel(event)
-
-    def scroll_from_wheel(self,event):
-        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            current=self.selected_ids()
-            delta=event.pixelDelta().y() or event.angleDelta().y()
-            self.zoom(1.15 if delta>0 else 1/1.15,current,
-                      anchor_x=round(event.position().x()))
-            event.accept();return
-        pixels=event.pixelDelta()
-        angles=event.angleDelta()
-        if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-            bar=self.verticalScrollBar()
-            delta=pixels.y() or pixels.x() or angles.y() or angles.x()
-        else:
-            bar=self.horizontalScrollBar()
-            delta=pixels.x() or pixels.y() or angles.x() or angles.y()
-        if delta:
-            # QWheelEvent usa sinais opostos para movimento do gesto e do
-            # conteúdo: arrastar o trackpad para a esquerda avança no tempo.
-            bar.setValue(bar.value()-int(delta))
         event.accept()
 
     def keyPressEvent(self,event):
@@ -855,14 +967,39 @@ class TimelineView(QGraphicsView):
         super().keyPressEvent(event)
 
     def dragEnterEvent(self,event):
-        if event.mimeData().hasUrls(): event.acceptProposedAction()
+        if (event.mimeData().hasUrls() or event.mimeData().hasFormat(TRANSITION_MIME)
+                or event.mimeData().hasFormat(DIRECTOR_MIME)):
+            event.acceptProposedAction()
         else: super().dragEnterEvent(event)
 
     def dragMoveEvent(self,event):
-        if event.mimeData().hasUrls(): event.acceptProposedAction()
+        if event.mimeData().hasFormat(TRANSITION_MIME) or event.mimeData().hasFormat(DIRECTOR_MIME):
+            point=self.mapToScene(event.position().toPoint())
+            if self._row_at(point.y()) and event.position().y()>=RULER_HEIGHT:
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+        elif event.mimeData().hasUrls(): event.acceptProposedAction()
         else: super().dragMoveEvent(event)
 
     def dropEvent(self,event):
+        if event.mimeData().hasFormat(DIRECTOR_MIME):
+            point=self.mapToScene(event.position().toPoint())
+            track_id=self._row_at(point.y())
+            if track_id and event.position().y()>=RULER_HEIGHT:
+                preset=bytes(event.mimeData().data(DIRECTOR_MIME)).decode('utf-8','replace')
+                self.director_dropped.emit(preset,track_id,max(0.,point.x()/self.pps))
+                event.acceptProposedAction()
+            return
+        if event.mimeData().hasFormat(TRANSITION_MIME):
+            point=self.mapToScene(event.position().toPoint())
+            track_id=self._row_at(point.y())
+            style=bytes(event.mimeData().data(TRANSITION_MIME)).decode('ascii','replace')
+            owner=bytes(event.mimeData().data(TRANSITION_MIME+'-owner')).decode('utf-8','replace')
+            if track_id and style in TRANSITION_STYLES and event.position().y()>=RULER_HEIGHT:
+                self.transition_dropped.emit(style,track_id,max(0.,point.x()/self.pps),owner)
+                event.acceptProposedAction()
+            return
         if event.mimeData().hasUrls():
             point=self.mapToScene(event.position().toPoint())
             trackid=self._row_at(point.y())
@@ -939,19 +1076,6 @@ class TrackHeader(QWidget):
             self.change_requested.emit(self.track.id,action)
 
 
-class TimelineHeaderScrollArea(QScrollArea):
-    """Cabeçalhos de faixa que encaminham a roda para a régua do tempo."""
-    def __init__(self,parent=None):
-        super().__init__(parent)
-        self.timeline_view=None
-
-    def wheelEvent(self,event):
-        if self.timeline_view is not None:
-            self.timeline_view.scroll_from_wheel(event)
-            return
-        super().wheelEvent(event)
-
-
 class TimelineWidget(QWidget):
     selected_changed = Signal(list)
     seek_requested = Signal(float)
@@ -960,6 +1084,8 @@ class TimelineWidget(QWidget):
     split_requested = Signal(str,float)
     slide_requested = Signal(str,float)
     media_dropped = Signal(str,str,float)
+    transition_dropped = Signal(str,str,float,str)
+    director_dropped = Signal(str,str,float)
     mode_changed = Signal(bool)
     play_toggle_requested = Signal()
     track_change_requested = Signal(str,str)
@@ -975,14 +1101,14 @@ class TimelineWidget(QWidget):
         super().__init__(parent)
         lay=QHBoxLayout(self)
         lay.setSpacing(0);lay.setContentsMargins(0,0,0,0)
-        self.headers=TimelineHeaderScrollArea()
+        self.headers=QScrollArea()
         self.headers.setFixedWidth(178)
         self.headers.setWidgetResizable(False)
         self.headers.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.headers.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.headers.setFrameShape(QFrame.Shape.NoFrame)
         self.view=TimelineView(self)
-        self.headers.timeline_view=self.view
+        self.headers._wheel_scroll_target=self.view
         lay.addWidget(self.headers)
         lay.addWidget(self.view,1)
         self.view.selected_changed.connect(self.selected_changed)
@@ -992,6 +1118,8 @@ class TimelineWidget(QWidget):
         self.view.split_requested.connect(self.split_requested)
         self.view.slide_requested.connect(self.slide_requested)
         self.view.media_dropped.connect(self.media_dropped)
+        self.view.transition_dropped.connect(self.transition_dropped)
+        self.view.director_dropped.connect(self.director_dropped)
         self.view.mode_changed.connect(self.mode_changed)
         self.view.play_toggle_requested.connect(self.play_toggle_requested)
         self.view.context_action_requested.connect(self.context_action_requested)
@@ -1031,6 +1159,3 @@ class TimelineWidget(QWidget):
     def selected_ids(self): return self.view.selected_ids()
     def select_all_clips(self): self.view.select_all_clips()
     def set_cursor(self,t): self.view.set_cursor(t)
-
-    def wheelEvent(self,event):
-        super().wheelEvent(event)

@@ -39,3 +39,10 @@ def preset_properties(index: int) -> dict[str, object]:
     return {'font_family': family, 'font_size': size, 'font_color': color,
             'stroke_color': stroke, 'stroke_width': width, 'preset_name': name,
             **extra}
+
+
+def apply_style(clip, index: int):
+    properties=preset_properties(index)
+    properties.pop('preset_name')
+    for name,value in properties.items():
+        setattr(clip,name,value)

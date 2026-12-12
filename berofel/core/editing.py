@@ -1,6 +1,16 @@
 """Ferramentas puras de precisão: snapping sem interferir em IA nem FFmpeg."""
 from __future__ import annotations
 
+TRANSITION_MIME = 'application/x-berofel-transition'
+TRANSITION_STYLES = {
+    'dissolve': 'Dissolvência',
+    'slide': 'Deslizar da direita',
+    'zoom': 'Zoom suave',
+    'slide-left': 'Deslizar da esquerda',
+    'slide-up': 'Deslizar de baixo',
+    'zoom-out': 'Afastar em zoom',
+}
+
 
 def snap_time(project, value, moving_id=None, *, threshold=.15, extra=(), also_end=None):
     """Retorna posição alinhada ao corte/marcador/cursor mais próximo.

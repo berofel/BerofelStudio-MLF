@@ -44,6 +44,244 @@ class FastNarrationProfileUiTests(unittest.TestCase):
         self.assertTrue(Path(settings.fileName()).is_relative_to(
             Path(self.settings_dir.name)))
 
+    def test_stale_voice_scan_callbacks_do_not_remove_new_scan(self):
+        source = str(Path('voice-reference.wav').resolve())
+        newer_task = object()
+        with patch('berofel.services.qwen3_tts_local.is_ready',return_value=False), \
+             patch('berofel.services.qwen3_native_tts.is_ready',return_value=False), \
+             patch('berofel.services.qwen3_purec_tts.is_ready',return_value=False):
+            panel = NarrationPanel()
+            panel._voice_reference_inspections[source] = newer_task
+            panel._voice_reference_inspection_modes[source] = 'report'
+            try:
+                panel._voice_reference_inspection_cancelled(object(), source)
+                panel._voice_reference_inspection_finished(
+                    object(), source, {'duration': 1.0}, None)
+                self.assertIs(panel._voice_reference_inspections[source], newer_task)
+                self.assertEqual(panel._voice_reference_inspection_modes[source], 'report')
+            finally:
+                panel.close()
+
+    def test_narration_panel_keeps_scrollbar_visible_for_long_controls(self):
+        from PySide6.QtCore import Qt
+        with patch('berofel.services.qwen3_tts_local.is_ready',return_value=False), \
+             patch('berofel.services.qwen3_native_tts.is_ready',return_value=False), \
+             patch('berofel.services.qwen3_purec_tts.is_ready',return_value=False):
+            panel=NarrationPanel()
+            try:
+                self.assertEqual(panel.objectName(),'narrationPanelScroll')
+                self.assertEqual(panel.verticalScrollBarPolicy(),
+                                 Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+                self.assertEqual(panel.verticalScrollBar().objectName(),
+                                 'narrationPanelVerticalScrollBar')
+            finally:
+                panel.close()
+
+    def test_hiss_control_is_purec_only_and_not_stacked_with_auto_studio(self):
+        with patch('berofel.services.qwen3_tts_local.is_ready',return_value=False), \
+             patch('berofel.services.qwen3_native_tts.is_ready',return_value=False), \
+             patch('berofel.services.qwen3_purec_tts.is_ready',return_value=False):
+            panel=NarrationPanel()
+            try:
+                purec=panel.clone_engine.findData('qwen3-tts-purec-int8')
+                if purec<0:
+                    panel.clone_engine.addItem('Pure C INT8 test','qwen3-tts-purec-int8')
+                    purec=panel.clone_engine.findData('qwen3-tts-purec-int8')
+                panel.clone_engine.setCurrentIndex(purec)
+                self.assertFalse(panel.hiss_mode.isHidden())
+                self.assertFalse(panel.hiss_mode.isEnabled())
+                panel.auto_studio_enabled.setChecked(False)
+                self.assertTrue(panel.hiss_mode.isEnabled())
+                local=panel.clone_engine.findData('qwen3-tts-local')
+                panel.clone_engine.setCurrentIndex(local)
+                self.assertTrue(panel.hiss_mode.isHidden())
+            finally:
+                panel.close()
+
+    def test_long_narration_segment_action_dispatches_one_selected_span(self):
+        import json
+        from unittest.mock import Mock
+        from berofel.services.narration_service import NarrationRequest
+        from berofel.ui import narration_panel as panel_module
+        with tempfile.TemporaryDirectory(prefix='bfs_segment_ui_') as folder, \
+             patch('berofel.services.qwen3_tts_local.is_ready',return_value=False), \
+             patch('berofel.services.qwen3_native_tts.is_ready',return_value=False), \
+             patch('berofel.services.qwen3_purec_tts.is_ready',return_value=False):
+            audio=Path(folder)/'long.wav'
+            audio.write_bytes(b'fixture')
+            audio.with_suffix('.segments.json').write_text(json.dumps({
+                'schema_version':2,'segments':[
+                    {'index':1,'start_seconds':0.,'end_seconds':1.,'spoken_text':'Primeira fala.'},
+                    {'index':2,'start_seconds':1.,'end_seconds':2.,'spoken_text':'Segunda fala.'},
+                ]}),encoding='utf-8')
+            request=NarrationRequest(text='Primeira fala. Segunda fala.',voice='voice.wav',
+                language='english',consent=True,engine='qwen3-tts-purec-int8')
+            panel=NarrationPanel()
+            try:
+                callback=Mock()
+                panel.on_regenerate_segment=callback
+                panel.set_result(str(audio),2.,False,request.engine,
+                    source_text=request.text,spoken_text=request.text,request=request)
+                panel.set_quality_result({
+                    'audio_rms_dbfs':-20.0,'audio_peak_dbfs':-3.0,
+                    'audio_clipped_fraction':0.0,'audio_warnings':[],
+                    'word_error_rate':.2,'character_error_rate':.1,
+                    'recognized_text':'Primeira fala. Segunda errada.',
+                    'segment_quality':{'available':True,
+                        'recommended_segment_indexes':[1],
+                        'segments':[{'segment_index':0,'word_error_rate':0.0},
+                                    {'segment_index':1,'word_error_rate':.5}]},
+                })
+                self.assertTrue(panel.regenerate_segment.isEnabled())
+                selected_items={}
+                def choose(_parent,_title,_label,items,current,_editable):
+                    selected_items['items']=items
+                    selected_items['current']=current
+                    return items[current],True
+                with patch.object(panel_module.QInputDialog,'getItem',side_effect=choose):
+                    panel._regenerate_segment()
+                self.assertEqual(selected_items['current'],1)
+                self.assertTrue(selected_items['items'][1].startswith(
+                    '⚠ Ouvir · Trecho 2 · WER estimado 50%'))
+                callback.assert_called_once_with(str(audio),request,1)
+            finally:
+                panel.close()
+
+    def test_reference_report_shows_spectral_metrics_as_non_identity_diagnostics(self):
+        from PySide6.QtWidgets import QMessageBox
+        with patch('berofel.services.qwen3_native_tts.is_ready',return_value=False), \
+             patch('berofel.services.qwen3_purec_tts.is_ready',return_value=False), \
+             patch.object(QMessageBox,'information') as show:
+            panel=NarrationPanel()
+            try:
+                panel._show_voice_reference_report({
+                    'duration':4.0,'source_duration':4.0,'selected_start':0.0,
+                    'audible_signal_seconds':3.8,'sample_rate':24000,'rms_dbfs':-20.0,
+                    'peak_dbfs':-2.0,'silence_fraction':.05,'clipped_fraction':0.0,
+                    'warnings':[],'acoustic_features':{},'pitch_features':{},
+                    'spectral_features':{'status':'measured',
+                        'spectral_centroid_hz_p50':1400.0,
+                        'spectral_rolloff85_hz_p50':6200.0,
+                        'spectral_flatness_p50':.08,
+                        'mfcc_median':[1.0,2.0,3.0,4.0,5.0],
+                        'hnr_acf_proxy_db_p50':8.0},
+                })
+                message=show.call_args.args[2]
+                self.assertIn('centroide 1400 Hz',message)
+                self.assertIn('MFCCs medianos C0–C4',message)
+                self.assertIn('não identificam locutor',message)
+            finally:
+                panel.close()
+
+    def test_quality_inspection_distinguishes_silent_wav_from_parakeet_result(self):
+        with patch('berofel.services.qwen3_native_tts.is_ready',return_value=False), \
+             patch('berofel.services.qwen3_purec_tts.is_ready',return_value=False):
+            panel=NarrationPanel()
+            try:
+                panel.set_quality_result({
+                    'audio_rms_dbfs':-240.0,'audio_peak_dbfs':-240.0,
+                    'audio_clipped_fraction':0.0,'audio_warnings':['WAV silencioso.'],
+                    'verification_skipped_reason':'Parakeet não foi iniciado porque o WAV está silencioso.',
+                    'word_error_rate':1.0,'character_error_rate':1.0,
+                    'recognized_text':'','review_required':True,
+                })
+                status=panel.status.text()
+                self.assertIn('comparação textual não executada',status)
+                self.assertIn('Parakeet não foi iniciado',status)
+                self.assertNotIn('WER 100.0%',status)
+            finally:
+                panel.close()
+
+    def test_quality_result_shows_speech_rate_only_with_word_timestamps(self):
+        with patch('berofel.services.qwen3_native_tts.is_ready',return_value=False), \
+             patch('berofel.services.qwen3_purec_tts.is_ready',return_value=False):
+            panel=NarrationPanel()
+            try:
+                panel.set_quality_result({
+                    'audio_rms_dbfs':-20.0,'audio_peak_dbfs':-3.0,
+                    'audio_clipped_fraction':0.0,'audio_warnings':[],
+                    'word_error_rate':0.0,'character_error_rate':0.0,
+                    'recognized_text':'Hoje vamos editar.',
+                    'speech_rate':{'wpm_wall':90.0,'wpm_active':130.0,
+                                   'word_count':3,
+                                   'inter_word_gap_p50_seconds':.2,
+                                   'inter_word_gap_p90_seconds':.7,
+                                   'gaps_at_least_0_5_seconds':1},
+                })
+                self.assertIn('90 palavras/min no áudio',panel.status.text())
+                self.assertIn('130 palavras/min em fala ativa (3 palavras)',
+                              panel.status.text())
+                self.assertIn('p50 0.20 s · p90 0.70 s · >0,5 s: 1',
+                              panel.status.text())
+                panel.set_quality_result({
+                    'audio_rms_dbfs':-20.0,'audio_peak_dbfs':-3.0,
+                    'audio_clipped_fraction':0.0,'audio_warnings':[],
+                    'word_error_rate':0.0,'character_error_rate':0.0,
+                    'recognized_text':'Hoje vamos editar.',
+                    'speech_rate':{'wpm_wall':None,'wpm_active':None},
+                })
+                self.assertNotIn('palavras/min',panel.status.text())
+            finally:
+                panel.close()
+
+    def test_quality_result_identifies_segments_for_listening_without_auto_regeneration(self):
+        with patch('berofel.services.qwen3_native_tts.is_ready',return_value=False), \
+             patch('berofel.services.qwen3_purec_tts.is_ready',return_value=False):
+            panel=NarrationPanel()
+            try:
+                panel.set_quality_result({
+                    'audio_rms_dbfs':-20.0,'audio_peak_dbfs':-3.0,
+                    'audio_clipped_fraction':0.0,'audio_warnings':[],
+                    'word_error_rate':.12,'character_error_rate':.05,
+                    'recognized_text':'Olá mundo. Tudo errado.',
+                    'segment_quality':{
+                        'available':True,
+                        'segments':[
+                            {'segment_index':0,'word_error_rate':0.0},
+                            {'segment_index':1,'word_error_rate':.5},
+                        ],
+                        'recommended_segment_indexes':[1],
+                    },
+                })
+                status=panel.status.text()
+                self.assertIn('Trechos para ouvir',status)
+                self.assertIn('2 (50%)',status)
+                self.assertIn('somente após ouvir',status)
+            finally:
+                panel.close()
+
+    def test_narration_result_surfaces_interpretation_as_advisory_and_preserves_it_after_review(self):
+        with patch('berofel.services.qwen3_native_tts.is_ready',return_value=False), \
+             patch('berofel.services.qwen3_purec_tts.is_ready',return_value=False):
+            panel=NarrationPanel()
+            try:
+                plan={
+                    'method':'deterministic_pt_br_rules',
+                    'sentences':[
+                        {'emotion':'joy','style':'euphoria','confidence':.9,
+                         'style_confidence':.88},
+                        {'emotion':'fear','style':'suspense','confidence':.7,
+                         'style_confidence':.74},
+                    ],
+                }
+                panel.set_result('/tmp/voice.wav',2.,False,
+                    'qwen3-tts-purec-int8',spoken_text='Nós conseguimos!',
+                    narrative_interpretation=plan)
+                initial=panel.status.text()
+                self.assertIn('Leitura consultiva do roteiro',initial)
+                self.assertIn('euforia: 1 frase(s)',initial)
+                self.assertIn('suspense: 1 frase(s)',initial)
+                self.assertIn('não aplica emoção ou prosódia por frase',initial)
+                panel.set_quality_result({
+                    'word_error_rate':0.,'character_error_rate':0.,
+                    'recognized_text':'Nós conseguimos!',
+                    'audio_rms_dbfs':-20.,'audio_peak_dbfs':-3.,
+                    'audio_clipped_fraction':0.,'audio_warnings':[],
+                })
+                self.assertIn('Leitura consultiva do roteiro',panel.status.text())
+            finally:
+                panel.close()
+
     def test_purec_turbo_thread_budget_persists_between_panels(self):
         with patch('berofel.services.qwen3_native_tts.is_ready',return_value=False), \
              patch('berofel.services.qwen3_purec_tts.is_ready',return_value=True):
@@ -59,21 +297,59 @@ class FastNarrationProfileUiTests(unittest.TestCase):
             finally:
                 restored.close()
 
-    def test_ptbr_defaults_original_but_keeps_purec_as_explicit_speed_choice(self):
+    def test_ptbr_defaults_to_purec_when_available_and_keeps_original_manual(self):
+        from PySide6.QtCore import QSettings
+        QSettings(QSettings.Format.IniFormat,QSettings.Scope.UserScope,
+                  'Berofel','BerofelStudio').remove('narration/clone_engine')
         with patch('berofel.services.qwen3_native_tts.is_ready',return_value=True), \
              patch('berofel.services.qwen3_purec_tts.is_ready',return_value=True):
             panel=NarrationPanel()
             try:
                 panel.language.setCurrentIndex(panel.language.findData('portuguese'))
-                self.assertEqual(panel.clone_engine.currentData(),'qwen3-tts-local')
-                self.assertIn('Recomendado para clonagem',panel.clone_engine.currentText())
-                self.assertIn('sem token separado de sotaque',panel.license_note.text())
+                self.assertEqual(panel.clone_engine.currentData(),'qwen3-tts-purec-mixed')
+                self.assertIn('Turbo — Pure C Mixer',panel.clone_engine.currentText())
                 panel.language.setCurrentIndex(panel.language.findData('english'))
                 panel.clone_engine.setCurrentIndex(
-                    panel.clone_engine.findData('qwen3-tts-purec-int8'))
+                    panel.clone_engine.findData('qwen3-tts-local'))
+                self.assertIn('Manual · Original',panel.clone_engine.currentText())
                 panel.language.setCurrentIndex(panel.language.findData('portuguese'))
-                self.assertEqual(panel.clone_engine.currentData(),'qwen3-tts-purec-int8')
-                self.assertIn('x-vector',panel.license_note.text())
+                self.assertEqual(panel.clone_engine.currentData(),'qwen3-tts-local')
+                self.assertFalse(panel.clone_engine.isHidden())
+            finally:
+                panel.close()
+
+    def test_original_is_preserved_when_it_was_explicitly_saved(self):
+        from PySide6.QtCore import QSettings
+        settings=QSettings(QSettings.Format.IniFormat,QSettings.Scope.UserScope,
+                           'Berofel','BerofelStudio')
+        settings.setValue('narration/clone_engine','qwen3-tts-local')
+        with patch('berofel.services.qwen3_native_tts.is_ready',return_value=False), \
+             patch('berofel.services.qwen3_purec_tts.is_ready',return_value=True):
+            panel=NarrationPanel()
+            try:
+                self.assertEqual(panel.clone_engine.currentData(),'qwen3-tts-local')
+                self.assertIn('Manual · Original',panel.clone_engine.currentText())
+            finally:
+                panel.close()
+
+    def test_original_requires_manual_selection_when_purec_is_not_installed(self):
+        from PySide6.QtWidgets import QMessageBox
+        from unittest.mock import Mock
+        from PySide6.QtCore import QSettings
+        QSettings(QSettings.Format.IniFormat,QSettings.Scope.UserScope,
+                  'Berofel','BerofelStudio').remove('narration/clone_engine')
+        with patch('berofel.services.qwen3_native_tts.is_ready',return_value=False), \
+             patch('berofel.services.qwen3_purec_tts.is_ready',return_value=False), \
+             patch.object(QMessageBox,'information') as information:
+            panel=NarrationPanel()
+            try:
+                panel.on_generate=Mock()
+                self.assertEqual(panel.clone_engine.currentData(),'__select_engine__')
+                panel._generate(False)
+                panel.on_generate.assert_not_called()
+                information.assert_called_once()
+                self.assertIn('Original Qwen3-TTS Base permanece disponível como escolha manual',
+                              information.call_args.args[2])
             finally:
                 panel.close()
 
@@ -228,6 +504,60 @@ class FastNarrationProfileUiTests(unittest.TestCase):
             finally:
                 panel.close()
 
+    def test_purec_emotional_reference_is_explicit_opt_in_and_uses_reviewed_text(self):
+        from PySide6.QtWidgets import QMessageBox
+        with tempfile.TemporaryDirectory(prefix='bfs_emotion_ui_') as folder:
+            sample=Path(folder)/'authorized.wav'
+            sample.write_bytes(b'RIFF'+b'a'*300)
+            panel=NarrationPanel()
+            try:
+                engine='qwen3-tts-purec-int8'
+                if panel.clone_engine.findData(engine)<0:
+                    panel.clone_engine.addItem('Equilibrado Pure C INT8',engine)
+                panel.voice.setCurrentIndex(panel.voice.findData('__custom__'))
+                panel.clone_engine.setCurrentIndex(panel.clone_engine.findData(engine))
+                panel.sample_path.setText(str(sample))
+                panel.reference_text.setText('Transcrição revisada pelo Parakeet TDT v3.')
+                panel.reference_text_reviewed.setChecked(True)
+                panel.authorized.setChecked(True)
+                panel.set_text('Uma frase de teste para síntese.')
+                self.assertFalse(panel.use_emotional_reference.isChecked())
+                captured=[]
+                panel.on_generate=lambda request,insert:captured.append((request,insert))
+                with patch.object(QMessageBox,'warning') as warning:
+                    panel._generate(False)
+                self.assertEqual(len(captured),1)
+                self.assertFalse(captured[-1][0].emotion_by_example)
+                panel.use_emotional_reference.setChecked(True)
+                with patch.object(QMessageBox,'warning') as warning:
+                    panel._generate(False)
+                self.assertEqual(len(captured),2)
+                request,insert=captured[-1]
+                self.assertTrue(request.emotion_by_example)
+                self.assertEqual(request.reference_text,
+                                 'Transcrição revisada pelo Parakeet TDT v3.')
+                self.assertTrue(request.reference_text_reviewed)
+                self.assertFalse(insert)
+                warning.assert_not_called()
+            finally:
+                panel.close()
+
+    def test_emotional_reference_control_is_hidden_when_installed_binary_lacks_capability(self):
+        panel=NarrationPanel()
+        try:
+            engine='qwen3-tts-purec-int8'
+            if panel.clone_engine.findData(engine)<0:
+                panel.clone_engine.addItem('Equilibrado Pure C INT8',engine)
+            panel.voice.setCurrentIndex(panel.voice.findData('__custom__'))
+            panel.clone_engine.setCurrentIndex(panel.clone_engine.findData(engine))
+            with patch('berofel.services.qwen3_purec_tts.supports_emotion_by_example',
+                       return_value=False):
+                panel._update_custom()
+            self.assertTrue(panel.use_emotional_reference.isHidden())
+            self.assertIn('indisponível',panel.license_note.text())
+        finally:
+            panel.close()
+
     def test_choosing_low_quality_reference_warns_without_editing_the_source(self):
         from PySide6.QtWidgets import QFileDialog,QMessageBox
         report={'warnings':['Mais de 50% do trecho está quase silencioso; escolha uma fala mais contínua.'],
@@ -314,6 +644,52 @@ class FastNarrationProfileUiTests(unittest.TestCase):
         finally:
             panel.close()
 
+    def test_identity_diagnostic_is_manual_and_only_available_for_authorized_purec(self):
+        import wave
+        with tempfile.TemporaryDirectory(prefix='bfs_identity_ui_') as folder:
+            reference=Path(folder)/'reference.wav'
+            generated=Path(folder)/'generated.wav'
+            for path in (reference,generated):
+                with wave.open(str(path),'wb') as wav:
+                    wav.setnchannels(1);wav.setsampwidth(2);wav.setframerate(24000)
+                    wav.writeframes(b'\x01\x00'*2400)
+            panel=NarrationPanel()
+            try:
+                panel.set_result(str(generated),.1,False,'qwen3-tts-purec-int8',
+                    6,'Generated',source_text='texto',spoken_text='texto',
+                    voice_reference_path=str(reference),voice_consent=True)
+                calls=[]
+                panel.on_compare_identity=lambda *args:calls.append(args)
+                self.assertTrue(panel.compare_identity.isEnabled())
+                self.assertEqual(panel._player.playbackState().value,0)
+                panel.compare_identity.click()
+                self.assertEqual(calls,[(
+                    str(generated),str(reference),'qwen3-tts-purec-int8',6,True)])
+                self.assertEqual(panel._player.playbackState().value,0)
+                panel.set_result(str(generated),.1,False,'qwen3-tts-local',
+                    source_text='texto',voice_reference_path=str(reference),voice_consent=True)
+                self.assertFalse(panel.compare_identity.isEnabled())
+            finally:
+                panel.close()
+
+    def test_bvi34_status_never_claims_calibrated_fidelity(self):
+        panel=NarrationPanel()
+        try:
+            self.assertIn('calibração pendente',panel.fidelity_status.text())
+            panel.set_identity_result({
+                'cosine_similarity':.91,
+                'bvi34_diagnostic':{
+                    'status':'identity_unverified',
+                    'reference_features':{'n':12},
+                    'output_features':{'n':13},
+                },
+            })
+            self.assertIn('identidade não verificada',panel.fidelity_status.text())
+            self.assertIn('Não calibrada',panel.status.text())
+            self.assertEqual(panel._player.playbackState().value,0)
+        finally:
+            panel.close()
+
     def test_asr_reference_draft_requires_review_and_text_changes_invalidate_it(self):
         from PySide6.QtWidgets import QMessageBox
         with tempfile.TemporaryDirectory(prefix='bfs_asr_review_gate_') as folder:
@@ -325,7 +701,7 @@ class FastNarrationProfileUiTests(unittest.TestCase):
                 panel.sample_path.setText(str(sample))
                 panel.authorized.setChecked(True)
                 panel.text.setPlainText('Uma frase diferente da referência.')
-                panel.set_reference_transcript({'text':'Rascunho do Whisper.',
+                panel.set_reference_transcript({'text':'Rascunho do Parakeet.',
                     'reference_window':{'start':2.0,'duration':12.0},
                     'mean_word_confidence':.64})
                 self.assertFalse(panel.reference_text_reviewed.isChecked())

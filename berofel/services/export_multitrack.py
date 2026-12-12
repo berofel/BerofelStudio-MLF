@@ -1,5 +1,6 @@
 """Composição multitrilha FFmpeg compartilhada entre exportação e reprodução ao vivo."""
 from __future__ import annotations
+from math import isfinite
 from pathlib import Path
 import tempfile
 import subprocess
@@ -11,13 +12,14 @@ from berofel.services.voice_dsp import (clip_voice_eq, voice_eq_filters,
     voice_pitch_filters, combined_rubberband_filter)
 from berofel.core.motion import ff_expr, value_at
 from berofel.services.performance import current_profile
+from berofel.services.chroma_key import key_graph, fill_graph
 
 
 def _escape_path(path: str) -> str:
     return str(path)
 
 
-def _make_title_png(c, filepath, width, height):
+def _make_title_png(c, filepath, width, height, visible_end=None):
     # Textos exportados como PNG transparente, evitando dependencias do
     # filtro drawtext/fontconfig do FFmpeg em Windows recem formatado.
     from PIL import Image, ImageDraw, ImageFont
@@ -66,6 +68,17 @@ def _make_title_png(c, filepath, width, height):
     alignment=str(getattr(c,'text_alignment','center'))
     measured=[draw.textbbox((0,0),line,font=font)[2] for line in wrapped]
     widest=max(measured,default=0)
+    paint_lines=wrapped
+    if visible_end is not None:
+        paint_lines=[]
+        remainder=text
+        position=0
+        for line in wrapped:
+            position+=len(remainder)-len(remainder.lstrip())
+            remainder=remainder.lstrip()
+            paint_lines.append(line[:max(0,visible_end-position)])
+            position+=len(line)
+            remainder=remainder[len(line):]
     if getattr(c,'background_color','') and float(getattr(c,'background_opacity',0))>0:
         bg=rgba(c.background_color,int(255*max(0.,min(1.,float(c.background_opacity)))))
         pad_x=max(10,int(c.font_size*.28));pad_y=max(6,int(c.font_size*.12))
@@ -73,25 +86,53 @@ def _make_title_png(c, filepath, width, height):
         by0=base_y-pad_y;by1=base_y+line_height*len(wrapped)-int(c.font_size*.15)+pad_y
         draw.rounded_rectangle((bx0,by0,bx1,by1),radius=max(3,int(c.font_size*.12)),fill=bg)
     if getattr(c,'shadow_enabled',False):
-        for j,line in enumerate(wrapped):
+        for j,line in enumerate(paint_lines):
             anchor={'left':'lt','right':'rt'}.get(alignment,'mt')
             x=width*.07 if alignment=='left' else width*.93 if alignment=='right' else width//2
+            if visible_end is not None:
+                x-=draw.textlength(wrapped[j],font=font)*({'mt':.5,'rt':1}.get(anchor,0))
+                anchor='lt'
             draw.text((x+2,base_y+j*line_height+3),line,font=font,anchor=anchor,
                       fill=(0,0,0,150),stroke_width=0)
-    for j,line in enumerate(wrapped):
+    for j,line in enumerate(paint_lines):
         # stroke cria contorno legivel sobre clipes claros
         anchor={'left':'lt','right':'rt'}.get(alignment,'mt')
         x=width*.07 if alignment=='left' else width*.93 if alignment=='right' else width//2
+        if visible_end is not None:
+            x-=draw.textlength(wrapped[j],font=font)*({'mt':.5,'rt':1}.get(anchor,0))
+            anchor='lt'
         draw.text((x,base_y+j*line_height),line,font=font,
                   anchor=anchor,fill=fill,stroke_width=max(0,min(12,int(getattr(c,'stroke_width',3)))),
                   stroke_fill=stroke)
     im.save(filepath)
 
 
+def _fade_chain(clip,original,offset,rate,*,audio=False):
+    incoming=original.audio_fade_in if audio else original.fade_in
+    outgoing=original.audio_fade_out if audio else original.fade_out
+    incoming=min(incoming,original.duration)
+    outgoing=min(outgoing,original.duration)
+    outgoing_start=original.duration-outgoing
+    name='afade' if audio else 'fade'
+    alpha='' if audio else ':alpha=1'
+    parts=[]
+    if incoming>.001 and offset<incoming:
+        parts.append(f'{name}=t=in:st=0:d={incoming:.5f}{alpha}')
+    if outgoing>.001 and offset+clip.duration>outgoing_start:
+        parts.append(f'{name}=t=out:st={outgoing_start:.5f}:d={outgoing:.5f}{alpha}')
+    if not parts:
+        return ''
+    ticks=round(offset*rate)
+    if ticks:
+        pts='asetpts' if audio else 'setpts'
+        parts=[f'{pts}=PTS+{ticks}',*parts,f'{pts}=PTS-{ticks}']
+    return ','+','.join(parts)
+
+
 def _graph_and_inputs(project, tempdir, include_audio=True, include_video=True,
                       total_duration=None,voice_control_address=None,
                       voice_targets_out=None,voice_initial_out=None,
-                      voice_control_clip_ids=None):
+                      voice_control_clip_ids=None,*,checkerboard=False):
     """Retorna args de entrada e grafo; nao executa FFmpeg aqui.
 
     Ordem dos tracks armazenados: indice 0 = mais alto na interface.
@@ -103,12 +144,25 @@ def _graph_and_inputs(project, tempdir, include_audio=True, include_video=True,
     filters=[]
     visual=None
     if include_video:
-        inputs=['-f','lavfi','-i',f'color=c=#0b101a:s={width}x{height}:r={fps}:d={duration:.6f}']
+        if checkerboard:
+            tiles_w=max(2,2*round(width/64))
+            tiles_h=max(2,2*round(height/64))
+            background=(f"nullsrc=s={tiles_w}x{tiles_h}:r={fps}:d={duration:.6f},"
+                        "geq=lum='if(mod(X+Y,2),155,95)':cb=128:cr=128,"
+                        f'scale={width}:{height}:flags=neighbor')
+        else:
+            background=f'color=c=#0b101a:s={width}x{height}:r={fps}:d={duration:.6f}'
+        inputs=['-f','lavfi','-i',background]
         filters=['[0:v]format=rgba[base0]']
         visual = 'base0'
     audio_labels=[]
     solo_tracks = {t.id for t in project.tracks if t.solo}
     idx=1 if include_video else 0
+    fade_windows=getattr(project,'_fade_windows',{})
+    links=getattr(project,'_chroma_links',None)
+    if links is None:links=project.chroma_fill_links()
+    routed_fill_ids={clip.id for clip in links.values()}
+    chroma_canvas=getattr(project,'_chroma_canvas',(width,height))
     # lista em ordem de fundo -> frente. Na mesma camada, ultimo inserido acima.
     tracks=list(reversed(project.tracks))
     for track in tracks:
@@ -116,20 +170,31 @@ def _graph_and_inputs(project, tempdir, include_audio=True, include_video=True,
         ordered = sorted((c for c in project.clips if c.track_id == track.id),
                          key=lambda c:(c.stack_order,project.clips.index(c)))
         for c in ordered:
+            extra_inputs=0
             # Preserve short but valid clips: high-speed captions can be <80 ms.
             if c.duration<=.001:
                 continue
-            visual_on = (include_video and not track.hidden and c.kind in ('video','image','text'))
+            visual_on = (include_video and not track.hidden and c.id not in routed_fill_ids
+                         and c.kind in ('video','image','text'))
             audio_on = (include_audio and not track.muted
                         and (not solo_tracks or track.id in solo_tracks)
                         and c.kind in ('audio','video') and c.include_audio)
             if not visual_on and not audio_on:
                 continue
+            original,fade_offset=fade_windows.get(c.id,(c,0.))
             if c.kind=='text':
                 Path(tempdir).mkdir(parents=True, exist_ok=True)
-                title=Path(tempdir)/f'title_{idx}.png'
-                _make_title_png(c,str(title),width,height)
-                inputs += ['-loop','1','-framerate',str(fps),'-t',f'{c.duration:.6f}','-i',str(title)]
+                if c.caption_reveal in ('word','letter'):
+                    from .caption_reveal import caption_images
+                    anchor=project.clip(c.caption_anchor_clip_id)
+                    title=caption_images(c,Path(tempdir)/f'reveal_{idx}',fps,
+                        lambda out,end:_make_title_png(c,out,width,height,visible_end=end),
+                        source_speed=anchor.speed if anchor else 1.)
+                    inputs += ['-f','concat','-safe','0','-t',f'{c.duration:.6f}','-i',str(title)]
+                else:
+                    title=Path(tempdir)/f'title_{idx}.png'
+                    _make_title_png(c,str(title),width,height)
+                    inputs += ['-loop','1','-framerate',str(fps),'-t',f'{c.duration:.6f}','-i',str(title)]
                 has_audio=False
             elif c.kind=='image':
                 if not Path(c.source).is_file():
@@ -170,49 +235,93 @@ def _graph_and_inputs(project, tempdir, include_audio=True, include_video=True,
                 else:
                     alpha_filter=f'format=rgba,colorchannelmixer=aa={opacity:.4f}'
                 start_offset=max(0.,c.timeline_start)
-                effects=''
+                crop=''
+                grade=''
                 if c.kind in ('image','video'):
                     if any((c.crop_left,c.crop_right,c.crop_top,c.crop_bottom)):
                         left=max(0.,min(.45,c.crop_left))
                         right=max(0.,min(.45,c.crop_right))
                         top=max(0.,min(.45,c.crop_top))
                         bottom=max(0.,min(.45,c.crop_bottom))
-                        effects+=f'crop=w=iw*{1-left-right:.6f}:h=ih*{1-top-bottom:.6f}:'
-                        effects+=f'x=iw*{left:.6f}:y=ih*{top:.6f},'
+                        crop+=f'crop=w=iw*{1-left-right:.6f}:h=ih*{1-top-bottom:.6f}:'
+                        crop+=f'x=iw*{left:.6f}:y=ih*{top:.6f},'
                     if (abs(c.brightness)>1e-5 or abs(c.contrast-1)>1e-5 or
                         abs(c.saturation-1)>1e-5):
-                        effects+=(f'eq=brightness={max(-1,min(1,c.brightness)):.4f}:'
+                        grade+=(f'eq=brightness={max(-1,min(1,c.brightness)):.4f}:'
                                   f'contrast={max(0,min(2,c.contrast)):.4f}:'
                                   f'saturation={max(0,min(3,c.saturation)):.4f},')
-                fmt=(effects+f'scale=w=\'{w}\':h=\'{h}\':eval=frame:'
+                fmt=(f'scale=w=\'{w}\':h=\'{h}\':eval=frame:'
                      f'force_original_aspect_ratio=decrease,')
                 if abs(c.rotation)>1e-5 or c.keyframes.get('rotation'):
                     angle=ff_expr(c,'rotation',var='t')
                     diagonal='ceil(sqrt(iw*iw+ih*ih)/2)*2'
                     fmt+=(f"format=rgba,rotate=a='{angle}*PI/180':"
                           f"ow='{diagonal}':oh='{diagonal}':c=none,")
-                fmt+=alpha_filter
-                fade=''
-                if c.fade_in > .001:
-                    fade+=f',fade=t=in:st=0:d={min(c.fade_in,c.duration):.5f}:alpha=1'
-                if c.fade_out > .001:
-                    fade+=f',fade=t=out:st={max(0.,c.duration-c.fade_out):.5f}:'
-                    fade+=f'd={min(c.fade_out,c.duration):.5f}:alpha=1'
+                fmt=fmt.rstrip(',')
+                fade=_fade_chain(c,original,fade_offset,fps)
                 origin_duration=c.end-c.start if c.kind=='video' else c.duration
                 speed=c.speed if c.kind=='video' else 1.
-                filters.append(
-                    f'[{idx}:v]trim=duration={origin_duration:.6f},'
-                    f'setpts=(PTS-STARTPTS)/{speed:.8f},fps={fps},'
-                    f'{fmt}{fade},setpts=PTS+{start_offset:.6f}/TB[{out}]')
+                keyed=c.kind in ('image','video') and c.chroma_enabled
+                region=c.chroma_region if keyed else ()
+                video_chain=(f'[{idx}:v]trim=duration={origin_duration:.6f},'
+                             f'setpts=(PTS-STARTPTS)/{speed:.8f},fps={fps},'
+                             f'{"" if region else crop}')
+                if keyed:
+                    fill_filters=[]
+                    fill=links.get(c.id)
+                    lead,elapsed,play_length=c.chroma_fill_span(fill) if fill else (0.,0.,0.)
+                    if fill and play_length>=1/fps-1e-7:
+                        if not Path(fill.source).is_file():
+                            raise FileNotFoundError(f'Bloco vinculado ao Chroma Key ausente: {fill.source}')
+                        source_length=play_length*fill.speed if fill.kind=='video' else play_length
+                        if fill.kind=='image':
+                            inputs+=['-loop','1','-framerate',str(fps)]
+                        else:
+                            in_point=fill.start+elapsed*fill.speed
+                            inputs+=['-ss',f'{in_point:.6f}']
+                        inputs+=['-t',f'{source_length:.6f}','-i',fill.source]
+                        extra_inputs=1
+                        fill_filters=fill_graph(idx,idx+1,source_length,
+                                               fill.speed if fill.kind=='video' else 1.,fps,
+                                               clip=fill,elapsed=elapsed,lead=lead,canvas=chroma_canvas)
+                    elif c.chroma_fill_source and not fill:
+                        source=c.chroma_fill_source
+                        if not Path(source).is_file():
+                            raise FileNotFoundError(f'Preenchimento do Chroma Key ausente: {source}')
+                        if c.chroma_fill_kind=='image':
+                            inputs+=['-loop','1','-framerate',str(fps),'-t',f'{origin_duration:.6f}','-i',source]
+                        else:
+                            fill_duration,has_video,_=media_info(source)
+                            if not has_video or not isfinite(fill_duration) or fill_duration<=0:
+                                raise ValueError('O vídeo de preenchimento do Chroma Key está inválido.')
+                            offset=(c.start-c.chroma_fill_anchor)%fill_duration
+                            inputs+=['-stream_loop','-1','-ss',f'{offset:.6f}',
+                                     '-t',f'{origin_duration:.6f}','-i',source]
+                        extra_inputs=1
+                        fill_filters=fill_graph(idx,idx+1,origin_duration,speed,fps)
+                    filters.extend(key_graph(idx,video_chain,grade,c.chroma_color,
+                                             c.chroma_similarity,c.chroma_softness,c.chroma_spill,
+                                             supports_filter,shadows=c.chroma_shadows,
+                                             with_fill=bool(fill_filters),region=region,
+                                             region_method=c.chroma_region_method,
+                                             edge_level=c.chroma_edge_level))
+                    filters.extend(fill_filters)
+                    video_chain=f'[keyed{idx}]'+(crop if region else '')
+                else:
+                    video_chain+=grade
+                final_format=',format=rgba' if keyed else ''
+                filters.append(f'{video_chain}{alpha_filter}{fade},{fmt}{final_format},'
+                               f'setpts=PTS+{start_offset:.6f}/TB[{out}]')
                 next_base=f'base{idx}'
                 local_time=f'(t-{start_offset:.6f})'
                 px=ff_expr(c,'pos_x',var=local_time)
                 py=ff_expr(c,'pos_y',var=local_time)
                 ox=f'(W-w)/2+({px})'
                 oy=f'(H-h)/2+({py})'
+                overlay_format='format=rgb:alpha=straight:' if keyed else ''
                 filters.append(
                     f'[{visual}][{out}]overlay=x=\'{ox}\':y=\'{oy}\':'
-                    f'eval=frame:eof_action=pass:repeatlast=0:shortest=0:'
+                    f'{overlay_format}eval=frame:eof_action=pass:repeatlast=0:shortest=0:'
                     f"enable='between(t,{c.timeline_start:.6f},{max(c.timeline_start,c.timeline_end-.0005):.6f})'"
                     f'[{next_base}]')
                 visual=next_base
@@ -230,6 +339,8 @@ def _graph_and_inputs(project, tempdir, include_audio=True, include_video=True,
                 atempo=','.join(f'atempo={f:.6f}' for f in factors)
                 rubberband_available=supports_filter('rubberband')
                 volume=ff_expr(c,'volume',var='t')
+                if c.keyframes.get('director_mute'):
+                    volume=f"({volume})*({ff_expr(c,'director_mute',var='t')})"
                 equalizers=''
                 if c.audio_highpass and c.audio_highpass>=20:
                     equalizers+=f'highpass=f={min(20000,int(c.audio_highpass))},'
@@ -305,12 +416,7 @@ def _graph_and_inputs(project, tempdir, include_audio=True, include_video=True,
                 right_gain=track_volume*(1. if pan>=0 else 1.+pan)
                 track_mix=(f'pan=stereo|c0={left_gain:.6f}*FL|'
                            f'c1={right_gain:.6f}*FR,')
-                afades=''
-                if c.audio_fade_in>.001:
-                    afades+=f',afade=t=in:st=0:d={min(c.audio_fade_in,c.duration):.5f}'
-                if c.audio_fade_out>.001:
-                    afades+=f',afade=t=out:st={max(0,c.duration-c.audio_fade_out):.5f}:'
-                    afades+=f'd={min(c.audio_fade_out,c.duration):.5f}'
+                afades=_fade_chain(c,original,fade_offset,48000,audio=True)
                 filters.append(f'[{idx}:a]atrim=duration={c.end-c.start:.6f},'
                                # atempo pode emitir timestamps com deslocamento; zera
                                # novamente antes do delay da camada para manter áudio,
@@ -323,7 +429,7 @@ def _graph_and_inputs(project, tempdir, include_audio=True, include_video=True,
                                f'{voice_limiter},'
                                f'adelay={delay_ms}:all=1,asetpts=PTS-STARTPTS[{al}]')
                 audio_labels.append(al)
-            idx+=1
+            idx+=1+extra_inputs
     if include_video:
         filters.append(f'[{visual}]format=yuv420p[vout]')
     if not include_audio:
@@ -363,8 +469,17 @@ def _needs_segmented_export(project) -> bool:
     Também funciona em Linux para que projetos tenham comportamento portátil.
     """
     usable=[c for c in project.clips if c.duration >= .08]
-    return (len(usable) > 36 or
-            sum(len(str(c.source))*2 + 150 for c in usable) > 15000)
+    links=project.chroma_fill_links()
+    fills=[links[c.id].source if c.id in links else c.chroma_fill_source for c in usable
+           if c.chroma_enabled and (c.chroma_fill_source or c.id in links)]
+    return (len(usable)+len(fills) > 36 or
+            sum(len(str(c.source))*2 + 150 for c in usable) +
+            sum(len(path)*2 + 100 for path in fills) > 15000)
+
+
+def _source_paths(project):
+    return {Path(source).resolve() for clip in project.clips
+            for source in (clip.source,clip.chroma_fill_source) if source}
 
 
 def _render_blank_segment(project, path, seconds, control=None):
@@ -392,8 +507,7 @@ def _export_large_project(project, destination, on_progress=None, control=None, 
     """
     from berofel.services.preview_pipeline import crop_project, _window_length
     destination=Path(destination).resolve()
-    sources={Path(c.source).resolve() for c in project.clips if c.source}
-    if destination in sources:
+    if destination in _source_paths(project):
         raise ValueError('Exportação bloqueada: não sobrescreva a mídia original.')
     total=project.duration
     if total <= 0:
@@ -462,8 +576,7 @@ def export_project(project, destination, on_progress=None, control=None, stage=N
     if _allow_segments and _needs_segmented_export(project):
         return _export_large_project(project,destination,on_progress,control,stage)
     output=Path(destination).resolve()
-    inputs_original={Path(c.source).resolve() for c in project.clips if c.source}
-    if output in inputs_original:
+    if output in _source_paths(project):
         raise ValueError('Exportação bloqueada: escolha outro nome para preservar o arquivo original.')
     temporary=output.with_name('.'+output.stem+'.bfs_'+uuid4().hex+'.mp4')
     with tempfile.TemporaryDirectory(prefix='bfs_export_') as folder:
@@ -538,8 +651,7 @@ def export_audio_wav(project, destination, *, sample_rate=48000, pcm='pcm_s24le'
     if pcm not in ('pcm_s16le','pcm_s24le','pcm_s32le','pcm_f32le'):
         raise ValueError('Profundidade PCM não suportada.')
     output=Path(destination).resolve()
-    sources={Path(c.source).resolve() for c in project.clips if c.source}
-    if output in sources:
+    if output in _source_paths(project):
         raise ValueError('Exportação bloqueada: escolha outro nome para preservar o arquivo original.')
     if not output.parent.exists():
         output.parent.mkdir(parents=True,exist_ok=True)
@@ -566,10 +678,13 @@ def export_audio_wav(project, destination, *, sample_rate=48000, pcm='pcm_s24le'
             except OSError:pass
 
 
-def render_frame(project, second, destination, control=None):
+def render_frame(project, second, destination, control=None, *, checkerboard=False):
     """Frame em tempo absoluto; recorta ANTES de filtrar para scrub eficiente."""
     from berofel.services.preview_pipeline import crop_project
     if control:control.checkpoint()
+    path=Path(destination)
+    if path.exists() and path.resolve() in _source_paths(project):
+        raise ValueError('Exportação bloqueada: escolha outro nome para preservar o arquivo original.')
     with tempfile.TemporaryDirectory(prefix='bfs_frame_') as folder:
         duration=max(project.duration, 0.)
         if duration <= 0:
@@ -579,9 +694,22 @@ def render_frame(project, second, destination, control=None):
         at=min(max(0.,float(second)),max(0.,duration-1/max(1,project.fps)))
         portion, span=crop_project(project,at,length=max(0.10,2/max(1,project.fps)))
         inputs,graph,_=_graph_and_inputs(portion,folder,include_audio=False,
-                                         total_duration=span)
+                                         total_duration=span,checkerboard=checkerboard)
         graphfile=Path(folder)/'filtros.txt'
         graphfile.write_text(graph,encoding='utf-8')
         _call_ffmpeg([*inputs,*filter_complex_file_args(graphfile),
                       '-map','[vout]','-frames:v','1','-update','1',
                       '-f','image2',destination],control=control)
+
+
+def render_source_frame(clip, second, destination, control=None):
+    """Show uncropped media using the same decoded coordinates as the regional key."""
+    if Path(destination).resolve()==Path(clip.source).resolve():
+        raise ValueError('Escolha um arquivo de saída separado da mídia original.')
+    seek=[]
+    if clip.kind=='video':
+        position=clip.start+max(0.,second-clip.timeline_start)*clip.speed
+        seek=['-ss',f'{position:.6f}']
+    _call_ffmpeg([*seek,'-i',clip.source,'-map','0:v:0','-frames:v','1',
+                  '-vf',"scale=w='min(iw,1280)':h='min(ih,1280)':force_original_aspect_ratio=decrease",
+                  '-pix_fmt','rgba','-update','1','-f','image2',str(destination)],control=control)

@@ -24,9 +24,10 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 
-from .ai_cache import cache_root, digest, write_json
+from .ai_cache import cache_root, digest, file_sha256, write_json
+from .voice_intelligence.text_normalizer import NORMALIZER_VERSION
 from .narration_service import (LANGUAGES, NarrationRequest, persistent_folder,
-                                _process_flags, validate_request,
+                                _process_flags, qwen_output_token_budget, validate_request,
                                 validate_clone_conditioning)
 
 ENGINE_ID='qwen3-tts-native-q4'
@@ -410,8 +411,9 @@ def generate_native_clone(request: NarrationRequest,progress=None,runner=None,
         embedding,embedding_hit,embedding_seconds=_native_embedding(reference,
             request.reference_text.strip(),model,control,stage,threads)
     if stage:stage('Qwen Turbo Q4 • usando modelo nativo já carregado')
-    voice_hash=hashlib.sha256(reference.read_bytes()).hexdigest()
-    key=digest({'engine':request.engine,'voice_sha256':voice_hash,'text':request.text.strip(),
+    voice_hash=file_sha256(reference)
+    key=digest({'engine':request.engine,'text_normalizer_version':NORMALIZER_VERSION,
+        'voice_sha256':voice_hash,'text':request.text.strip(),
         'language':request.language,'model':_fingerprint(exe,model,tokenizer),
         'threads':threads,
         'embedding':embedding.name})
@@ -432,7 +434,8 @@ def generate_native_clone(request: NarrationRequest,progress=None,runner=None,
         with _LOCK:
             process,model_load_seconds=_start_server(exe,model,tokenizer,control,threads)
             payload={'text':request.text.strip(),'output':str(temporary),
-                'language':_LANGUAGES[request.language],'max_tokens':2048,
+                'language':_LANGUAGES[request.language],
+                'max_tokens':qwen_output_token_budget(request.text),
                 'embedding_in':str(embedding)}
             if stream_file is not None:
                 stream_file.unlink(missing_ok=True)

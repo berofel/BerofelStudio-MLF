@@ -11,10 +11,15 @@ import shutil
 import subprocess
 import threading
 import time
+import uuid
 
 from .ai_cache import cache_root, source_identity, digest, write_json
+from .voice_intelligence.text_normalizer import NORMALIZER_VERSION
+from .voice_intelligence.sampling import get_sampling_profile
 from .narration_service import (NarrationRequest, persistent_folder,
                                 _process_flags, validate_clone_conditioning)
+from .qwen_hybrid_icl import (MODE as HYBRID_ICL_MODE, hybrid_prompt_key,
+    sha256_file, validate_hybrid_inputs)
 
 MODEL_ID='Qwen/Qwen3-TTS-12Hz-0.6B-Base'
 MODEL_REVISION='main'
@@ -291,7 +296,8 @@ def _prune_cache(folder: Path,keep: Path,max_mb: int=2048):
 
 
 def generate_local_clone(request: NarrationRequest, progress=None, runner=None,
-                         control=None, stage=None) -> dict:
+                         control=None, stage=None,
+                         ephemeral_output_path: str | Path | None = None) -> dict:
     """Run voice cloning on CPU in the optional, isolated Qwen3-TTS environment."""
     validate_clone_conditioning(request)
     if not request.text.strip():raise ValueError('Digite um texto para narrar.')
@@ -311,21 +317,67 @@ def generate_local_clone(request: NarrationRequest, progress=None, runner=None,
     model=model_path()
     from .audio_reference import REFERENCE_PREPARATION_VERSION,_reference_window
     window_start,window_duration,_activity=_reference_window(reference)
+    guide_path=None
+    guide_window=(None,None)
+    if request.hybrid_icl_enabled:
+        guide_path=Path(request.acting_guide_path).expanduser().resolve()
+        from .voice_profiles import VoiceProfileManager
+        guide_profile=VoiceProfileManager().get(request.acting_guide_profile_id)
+        if (guide_profile.get('authorized') is not True or
+                Path(guide_profile['sample_path']).resolve()!=guide_path):
+            raise PermissionError('O perfil-guia local não corresponde a um perfil autorizado selecionado no editor.')
+        if guide_profile.get('language')!=request.acting_guide_language:
+            raise ValueError('O idioma do perfil-guia mudou desde a seleção; escolha novamente a guia.')
+        guide_start=request.acting_guide_window_start
+        guide_duration=request.acting_guide_window_duration
+        validate_hybrid_inputs(identity_audio=reference,guide_audio=guide_path,
+            guide_text=request.acting_guide_text,
+            guide_reviewed=request.acting_guide_text_reviewed,
+            guide_authorized=request.acting_guide_authorized,
+            same_speaker_confirmed=request.acting_guide_same_speaker_confirmed,
+            language=request.language,guide_language=request.acting_guide_language,
+            guide_window_start=guide_start,guide_window_duration=guide_duration,
+            expected_guide_sha256=request.acting_guide_sha256)
+        from .audio_reference import validate_reference_transcript
+        validate_reference_transcript(request.acting_guide_text,guide_duration)
+        guide_window=(float(guide_start),float(guide_duration))
     if request.reference_text.strip():
         from .audio_reference import validate_reference_transcript
         validate_reference_transcript(request.reference_text,window_duration)
-    key=digest({'engine':'qwen3-tts-local','reference_preparation':REFERENCE_PREPARATION_VERSION,
+    key=digest({'engine':'qwen3-tts-local','text_normalizer_version':NORMALIZER_VERSION,
+        'reference_preparation':REFERENCE_PREPARATION_VERSION,
         'reference_window':(window_start,window_duration),
         'voice':_voice_fingerprint(reference),
         'model':_model_fingerprint(model),'text':request.text.strip(),
         'language':LANGUAGES[request.language],
         'reference_text':request.reference_text.strip(),
+        'sampling_profile':get_sampling_profile(request.sampling_profile).identifier,
         'consent':bool(request.consent)})
+    if request.hybrid_icl_enabled:
+        hybrid_key=hybrid_prompt_key(model_fingerprint=_model_fingerprint(model),
+            runtime_revision=QWEN_TTS_VERSION,
+            identity_sha256=_voice_fingerprint(reference)['sha256'],
+            guide_sha256=sha256_file(guide_path),
+            guide_text=request.acting_guide_text,
+            identity_window=(float(window_start),float(window_duration)),
+            guide_window=guide_window)
+        key=digest({'base':key,'hybrid_icl_key':hybrid_key,
+            'hybrid_icl_schema':1})
+    ephemeral = Path(ephemeral_output_path).expanduser().resolve() if ephemeral_output_path else None
+    if ephemeral is not None and ephemeral.exists():
+        raise FileExistsError('O destino temporário do ensaio já existe; não será sobrescrito.')
     root=cache_root().parent/'qwen3_tts'
-    directory=root/key[:2]/key
+    directory=ephemeral.parent if ephemeral is not None else root/key[:2]/key
     directory.mkdir(parents=True,exist_ok=True)
-    wav=directory/'audio.wav';metadata=directory/'result.json';cache_hit=False
-    if wav.is_file() and wav.stat().st_size>44 and metadata.is_file():
+    wav=ephemeral if ephemeral is not None else directory/'audio.wav'
+    metadata=directory/(f'.rehearsal-{uuid.uuid4().hex}.json' if ephemeral is not None
+                        else 'result.json')
+    job=directory/(f'.rehearsal-{uuid.uuid4().hex}.request.json' if ephemeral is not None
+                   else 'request.json')
+    result_file=directory/(f'.rehearsal-{uuid.uuid4().hex}.result.json' if ephemeral is not None
+                           else 'worker_result.json')
+    cache_hit=False
+    if ephemeral is None and wav.is_file() and wav.stat().st_size>44 and metadata.is_file():
         try:
             data=json.loads(metadata.read_text(encoding='utf-8'))
             cache_hit=data.get('key')==key and data.get('duration',0)>0
@@ -336,19 +388,30 @@ def generate_local_clone(request: NarrationRequest, progress=None, runner=None,
             if stage:stage('Qwen3-TTS Base • carregando modelo CPU nesta sessão')
         elif stage:
             stage('Qwen3-TTS Base • usando modelo carregado e perfil local')
-        job=directory/'request.json';result_file=directory/'worker_result.json'
         prompt_file=_prompt_cache_file(reference,request.reference_text,model,
                                        (window_start,window_duration))
+        if request.hybrid_icl_enabled:
+            prompt_root=prompt_file.parent
+            prompt_file=prompt_root/f'hybrid-v1-{hybrid_key}.npz'
         prompt_file.parent.mkdir(parents=True,exist_ok=True)
         job.unlink(missing_ok=True);result_file.unlink(missing_ok=True)
-        write_json(job,{'text':request.text.strip(),'reference':str(reference),
+        job_data={'text':request.text.strip(),'reference':str(reference),
             'reference_text':request.reference_text.strip(),
+            'sampling_profile':request.sampling_profile,
             'reference_window_start':window_start,
             'reference_window_duration':window_duration,
             'language':LANGUAGES[request.language],'model_path':str(model),
             'model_fingerprint':digest(_model_fingerprint(model)),
             'prompt_cache_path':str(prompt_file),
-            'output':str(wav),'consent':True})
+            'output':str(wav),'consent':True}
+        if request.hybrid_icl_enabled:
+            job_data.update({'hybrid_icl_enabled':True,
+                'guide_reference':str(guide_path),
+                'guide_text':request.acting_guide_text.strip(),
+                'guide_window_start':guide_window[0],
+                'guide_window_duration':guide_window[1],
+                'runtime_revision':QWEN_TTS_VERSION})
+        write_json(job,job_data)
         try:
             if runner is not None:runner(job,result_file)
             else:
@@ -360,7 +423,8 @@ def generate_local_clone(request: NarrationRequest, progress=None, runner=None,
             result=json.loads(result_file.read_text(encoding='utf-8'))
             duration=float(result['duration'])
             if not .01<duration<24*3600:raise RuntimeError('Duração de voz Qwen inválida.')
-            if request.language=='portuguese' and request.reference_text.strip():
+            if (not request.hybrid_icl_enabled and request.language=='portuguese'
+                    and request.reference_text.strip()):
                 if (result.get('conditioning_verified') is not True or
                         result.get('conditioning_mode')!='audio+transcript' or
                         result.get('icl_mode') is not True or
@@ -370,9 +434,18 @@ def generate_local_clone(request: NarrationRequest, progress=None, runner=None,
                         'O Qwen não confirmou clonagem PT-BR com áudio e transcrição '
                         'da referência. A geração foi descartada; nenhuma voz padrão '
                         'será usada como substituta.')
+            if request.hybrid_icl_enabled and (
+                    result.get('conditioning_verified') is not True or
+                    result.get('conditioning_mode') != HYBRID_ICL_MODE or
+                    result.get('hybrid_icl_schema') != 1 or
+                    not result.get('hybrid_guide_sha256_prefix')):
+                wav.unlink(missing_ok=True)
+                raise RuntimeError('O worker não confirmou que a composição ICL híbrida foi aplicada; áudio descartado, sem fallback silencioso.')
             prompt_cache_hit=bool(result.get('prompt_cache_hit'))
-            write_json(metadata,{'key':key,'duration':duration,
+            if ephemeral is None:
+                write_json(metadata,{'key':key,'duration':duration,
                 'engine':'qwen3-tts-local','prompt_cache_hit':prompt_cache_hit,
+                'sampling_profile':get_sampling_profile(request.sampling_profile).identifier,
                 'reference_window':result.get('reference_window'),
                 'conditioning_mode':result.get('conditioning_mode'),
                 'conditioning_verified':result.get('conditioning_verified',False),
@@ -388,10 +461,26 @@ def generate_local_clone(request: NarrationRequest, progress=None, runner=None,
                 'worker_model_load_seconds':result.get('worker_model_load_seconds',0.0),
                 'profile_prepare_seconds':result.get('profile_prepare_seconds',0.0),
                 'generation_seconds':result.get('generation_seconds',0.0)})
+                if request.hybrid_icl_enabled:
+                    data=json.loads(metadata.read_text(encoding='utf-8'))
+                    data.update({key:result.get(key) for key in (
+                        'hybrid_icl_schema','hybrid_identity_sha256_prefix',
+                        'hybrid_guide_sha256_prefix','hybrid_guide_text_sha256',
+                        'hybrid_guide_window')})
+                    write_json(metadata,data)
         finally:
             job.unlink(missing_ok=True);result_file.unlink(missing_ok=True)
     else:
         duration=float(data['duration'])
+        if request.hybrid_icl_enabled and (
+                data.get('conditioning_mode') != HYBRID_ICL_MODE or
+                data.get('hybrid_icl_schema') != 1 or
+                data.get('hybrid_guide_sha256_prefix') !=
+                    sha256_file(guide_path)[:12] or
+                data.get('hybrid_guide_text_sha256') != hashlib.sha256(
+                    request.acting_guide_text.strip().encode('utf-8')).hexdigest()):
+            wav.unlink(missing_ok=True);metadata.unlink(missing_ok=True)
+            raise RuntimeError('O cache não corresponde ao prompt ICL híbrido selecionado; cache invalidado sem fallback.')
         if request.language=='portuguese' and request.reference_text.strip() and (
                 data.get('conditioning_verified') is not True or
                 data.get('conditioning_mode')!='audio+transcript'):
@@ -405,18 +494,25 @@ def generate_local_clone(request: NarrationRequest, progress=None, runner=None,
         if stage:stage('Qwen3-TTS local • áudio recuperado do cache')
     if control:control.checkpoint()
     if progress:progress(2,3)
-    dest=persistent_folder(request.project_path);dest.mkdir(parents=True,exist_ok=True)
-    safe=''.join(c if c.isalnum() or c in '-_' else '_' for c in request.title.strip())[:48] or 'Narracao'
-    output=dest/f'{safe}_{time.strftime("%Y%m%d_%H%M%S")}_{key[:8]}.wav';counter=1
-    while output.exists():
-        output=dest/f'{safe}_{time.strftime("%Y%m%d_%H%M%S")}_{key[:8]}_{counter}.wav';counter+=1
-    shutil.copy2(wav,output)
-    if control and control.cancelled:
-        output.unlink(missing_ok=True);control.checkpoint()
-    try:_prune_cache(root,directory)
-    except OSError:pass
+    if ephemeral is not None:
+        output=ephemeral
+        metadata.unlink(missing_ok=True)
+        if control and control.cancelled:
+            output.unlink(missing_ok=True);control.checkpoint()
+    else:
+        dest=persistent_folder(request.project_path);dest.mkdir(parents=True,exist_ok=True)
+        safe=''.join(c if c.isalnum() or c in '-_' else '_' for c in request.title.strip())[:48] or 'Narracao'
+        output=dest/f'{safe}_{time.strftime("%Y%m%d_%H%M%S")}_{key[:8]}.wav';counter=1
+        while output.exists():
+            output=dest/f'{safe}_{time.strftime("%Y%m%d_%H%M%S")}_{key[:8]}_{counter}.wav';counter+=1
+        shutil.copy2(wav,output)
+        if control and control.cancelled:
+            output.unlink(missing_ok=True);control.checkpoint()
+        try:_prune_cache(root,directory)
+        except OSError:pass
     if progress:progress(3,3)
     return {'path':str(output),'duration':duration,'cache_hit':cache_hit,
+        'sampling_profile':get_sampling_profile(request.sampling_profile).identifier,
         'prompt_cache_hit':prompt_cache_hit,
         'reference_window':data.get('reference_window') if cache_hit else result.get('reference_window'),
         'conditioning_mode':data.get('conditioning_mode') if cache_hit else result.get('conditioning_mode'),
@@ -424,6 +520,8 @@ def generate_local_clone(request: NarrationRequest, progress=None, runner=None,
         'reference_sha256_prefix':data.get('reference_sha256_prefix') if cache_hit else result.get('reference_sha256_prefix'),
         'reference_text_word_count':data.get('reference_text_word_count') if cache_hit else result.get('reference_text_word_count'),
         'worker_pid':(data.get('worker_pid') if cache_hit else result.get('worker_pid')),
+        'hybrid_icl':bool(request.hybrid_icl_enabled),
+        'hybrid_guide_window':result.get('hybrid_guide_window') if request.hybrid_icl_enabled else None,
         'model_load_count':(data.get('model_load_count') if cache_hit else result.get('model_load_count')),
         'model_load_seconds':float(data.get('model_load_seconds',0.0) if cache_hit else result.get('model_load_seconds',0.0)),
         'worker_model_load_seconds':float(data.get('worker_model_load_seconds',0.0) if cache_hit else result.get('worker_model_load_seconds',0.0)),

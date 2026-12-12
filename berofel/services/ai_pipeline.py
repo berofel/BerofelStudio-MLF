@@ -450,12 +450,14 @@ class Pipeline:
         # A transcrição já validada no projeto dispensa extração/ASR para
         # qualquer subset, mesmo após split/corte ou se a faixa foi selecionada.
         # Silero independente ainda precisa extrair o sinal de áudio.
+        phase_started=time.perf_counter()
         for ch in chunks:
             if ch['clip'].id not in known_words or needs_vad:
                 ch['extract']=self._stage('extract',ch['clip'].source,ch['a'],ch['b'],
                                           {'rate':16000,'mono':True,'format':'wav_pcm16'},
                                           {'source':ch['clip'].source,'start':ch['a'],'duration':ch['duration']})
             step()
+        phase_seconds={'extract':time.perf_counter()-phase_started}
 
         # Etapa 2: uma única instância Silero ONNX para todos os lotes não armazenados.
         def vad_payload(ch):
@@ -470,7 +472,9 @@ class Pipeline:
                            'vad_model_path':str(vad_path),**params}
         if needs_vad:
             self._notify(f'Silero VAD • verificando {len(chunks)} trecho(s)')
+            phase_started=time.perf_counter()
             self._batch_stage(chunks,'vad',vad_payload,on_step=step)
+            phase_seconds['vad']=time.perf_counter()-phase_started
 
         transcript_stage='parakeet'
         def parakeet_payload(ch):
@@ -507,7 +511,9 @@ class Pipeline:
             for ch in chunks:
                 if ch['clip'].id in known_words:
                     step()  # checkpoint equivalente a um hit de transcrição prévia
+            phase_started=time.perf_counter()
             self._batch_stage(pending,transcript_stage,parakeet_payload,on_step=step)
+            phase_seconds['parakeet']=time.perf_counter()-phase_started
 
         # Etapa 4: análise contextual recebe uma transcrição completa por clipe, apenas com
         # texto e IDs. Isso evita reiniciar o ASR por cada lote de áudio.
@@ -632,7 +638,7 @@ class Pipeline:
                             'suggestions':suggestions})
         return {'reports':results,'suggestions':[f for r in results for f in r['suggestions']],
                 'cache_hits':self.cache_hits,'cache_misses':self.cache_misses,
-                'stages':self.stages,'mode':mode}
+                'stages':self.stages,'mode':mode,'phase_seconds':phase_seconds}
 
 
 def run_analysis(clips, options: AIOptions | None = None, progress=None, control=None, stage=None, mode='combined', known_words=None):

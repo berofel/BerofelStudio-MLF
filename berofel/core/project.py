@@ -91,9 +91,28 @@ class Clip:
     caption_source_end: float | None = None
     caption_words: list[dict] = field(default_factory=list)
     caption_generated_text: str = ''
+    caption_reveal: str = 'none'
+    caption_reveal_seconds: float = .6
     narration_script_id: str = ''
     narration_line_id: str = ''
     narration_voice_id: str = ''
+    chroma_enabled: bool = False
+    chroma_color: str = '#00FF00'
+    chroma_similarity: float = .12
+    chroma_softness: float = .03
+    chroma_spill: float = 0.0
+    chroma_shadows: bool = True
+    chroma_region: list[float] = field(default_factory=list)
+    chroma_region_method: str = 'color_edges'
+    chroma_edge_level: int = 30
+    chroma_fill_source: str = ''
+    chroma_fill_kind: str = ''
+    chroma_fill_anchor: float = 0.0
+    chroma_fill_clip_id: str = ''
+    placed_transition: dict = field(default_factory=dict)
+    director_source_id: str = ''
+    director_occurrence_id: str = ''
+    director_mute: float = 1.0     # multiplicador de ganho para fala de comando
 
     @property
     def duration(self) -> float:
@@ -102,6 +121,12 @@ class Clip:
     @property
     def timeline_end(self) -> float:
         return self.timeline_start + self.duration
+
+    def chroma_fill_span(self, fill: Clip) -> tuple[float,float,float]:
+        """Timeline-local lead, elapsed time in the fill and usable duration."""
+        delta=(self.start-self.chroma_fill_anchor)/self.speed
+        lead,elapsed=max(0.,-delta),max(0.,delta)
+        return lead,elapsed,max(0.,min(self.duration-lead,fill.duration-elapsed))
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -125,6 +150,8 @@ class Project:
     review_queue: list[dict] = field(default_factory=list)
     review_title: str = ''
     narration_scripts: list[dict] = field(default_factory=list)
+    voice_director: dict = field(default_factory=dict)
+    timelapse_enabled: bool = False
 
     @property
     def duration(self) -> float:
@@ -135,6 +162,29 @@ class Project:
 
     def clip(self, clip_id: str) -> Clip | None:
         return next((c for c in self.clips if c.id == clip_id), None)
+
+    def chroma_fill_links(self) -> dict[str, Clip]:
+        clips={c.id:c for c in self.clips if c.kind in ('video','image')}
+        return {host.id:clips[host.chroma_fill_clip_id] for host in clips.values()
+                if host.chroma_enabled and host.chroma_fill_clip_id in clips
+                and host.chroma_fill_clip_id!=host.id}
+
+    def chroma_timeline_pair(self, ids) -> tuple[Clip,Clip]:
+        selected=set(ids)
+        pair=[c for c in self.clips if c.id in selected]
+        if len(pair)!=2 or any(c.kind not in ('video','image') for c in pair):
+            raise ValueError('Selecione dois blocos de vídeo ou imagem com Ctrl+clique.')
+        if min(c.timeline_end for c in pair)-max(c.timeline_start for c in pair)<1/self.fps-1e-7:
+            raise ValueError('Sobreponha os dois blocos por pelo menos um quadro na timeline.')
+        order={t.id:i for i,t in enumerate(self.tracks)}
+        host,fill=sorted(pair,key=lambda c:(not c.chroma_enabled,order[c.track_id],-c.stack_order))
+        if any(not self.track_is_editable(c.track_id) for c in pair):
+            raise ValueError('Desbloqueie as camadas dos dois blocos para vincular.')
+        if (fill.chroma_fill_clip_id or any(
+                c.chroma_fill_clip_id==host.id or
+                (c.id!=host.id and c.chroma_fill_clip_id==fill.id) for c in self.clips)):
+            raise ValueError('Desvincule o preenchimento anterior antes de usar esses blocos juntos.')
+        return host,fill
 
     def relink_media(self, old_source: str, new_source: str) -> int:
         """Relink one missing source and its transcript references non-destructively.
@@ -151,6 +201,10 @@ class Project:
         for clip in self.clips:
             if clip.source and os.path.normcase(str(Path(clip.source).resolve()))==old_key:
                 clip.source=new_path
+                changed+=1
+            if (clip.chroma_fill_source and
+                    os.path.normcase(str(Path(clip.chroma_fill_source).resolve()))==old_key):
+                clip.chroma_fill_source=new_path
                 changed+=1
         media=[]
         seen=set()
@@ -177,9 +231,10 @@ class Project:
         self.ai_coverage=retained
         return changed
 
-    def _sync_auto_captions(self, clip: Clip) -> None:
+    def _sync_auto_captions(self, clip: Clip, anchored_captions=None) -> None:
         """Reposiciona legendas editáveis pelo intervalo de fonte do clipe."""
-        for caption in list(self.clips):
+        captions=(anchored_captions if anchored_captions is not None else self.clips)
+        for caption in list(captions):
             if (caption.kind != 'text' or caption.generated_by != 'auto_caption'
                     or caption.caption_anchor_clip_id != clip.id
                     or caption.caption_source_start is None
@@ -419,10 +474,12 @@ class Project:
             return False
         boundary = clip.start + time_in_clip*clip.speed
         first = replace(clip, id=new_id(), end=boundary, title=clip.title,
-                        keyframes=slice_keyframes(clip.keyframes, 0, time_in_clip))
+                        keyframes=slice_keyframes(clip.keyframes, 0, time_in_clip),
+                        placed_transition={},director_source_id=clip.director_source_id or clip.id)
         second = replace(clip, id=new_id(), start=boundary, title=clip.title,
                          keyframes=slice_keyframes(clip.keyframes, time_in_clip, clip.duration),
-                         timeline_start=clip.timeline_start+time_in_clip)
+                         timeline_start=clip.timeline_start+time_in_clip,placed_transition={},
+                         director_source_id=clip.director_source_id or clip.id)
         first.fade_out=0.0;first.audio_fade_out=0.0
         second.fade_in=0.0;second.audio_fade_in=0.0
         i = self.clips.index(clip)
@@ -699,7 +756,14 @@ class Project:
         return changed
 
     def drop_ids(self, ids: set[str]) -> None:
+        removed={c.id for c in self.clips if c.id in ids and self.track_is_editable(c.track_id)}
         self.clips = [c for c in self.clips if c.id not in ids or not self.track_is_editable(c.track_id)]
+        counts={}
+        for clip in self.clips:
+            if clip.group_id:counts[clip.group_id]=counts.get(clip.group_id,0)+1
+        for clip in self.clips:
+            if clip.group_id and counts.get(clip.group_id,0)<2:clip.group_id=''
+            if clip.chroma_fill_clip_id in removed:clip.chroma_fill_clip_id=''
 
     def cut_intervals(self, clip_id: str,
                       intervals: list[tuple[float, float]]) -> list[Clip]:
@@ -759,6 +823,7 @@ class Project:
             if a-cursor > .04:
                 piece = replace(clip, id=new_id(), start=clip.start+cursor*clip.speed,
                                 end=clip.start+a*clip.speed, timeline_start=output_pos,
+                                director_source_id=clip.director_source_id or clip.id,
                                 keyframes=slice_keyframes(clip.keyframes,cursor,a),
                                 fade_in=clip.fade_in if cursor<.001 else 0,
                                 fade_out=clip.fade_out if a>=clip.duration-.001 else 0,
@@ -787,6 +852,196 @@ class Project:
         for c in self.clips:
             if c.group_id in groups and self.track_is_editable(c.track_id):
                 c.group_id='';changed+=1
+        return changed
+
+    def close_gaps(self, ids: set[str], *, primary_track_id=None) -> dict:
+        """Fecha lacunas selecionadas sincronizando todas as camadas envolvidas.
+
+        O planejamento é feito antes da mutação. Grupos manuais e pares AV são
+        expandidos, e qualquer colisão com um clipe externo veta a transação.
+        """
+        selected={c.id for c in self.clips if c.id in ids}
+        primary={c.id for c in self.clips if c.id in selected and c.track_id==primary_track_id}
+        if not selected:return {'moved':0,'seconds':0.,'blocked':0}
+        groups={c.group_id for c in self.clips if c.id in selected and c.group_id}
+        selected.update(c.id for c in self.clips if c.group_id in groups)
+        selected.update(c.id for c in self.clips if c.caption_anchor_clip_id in selected)
+        clips=[c for c in self.clips if c.id in selected]
+        reference=[c for c in clips if c.id in primary] if primary_track_id is not None else [
+            c for c in clips if c.caption_anchor_clip_id not in selected]
+        components=[]
+        for a,b in sorted((c.timeline_start,c.timeline_end) for c in reference if c.duration>0):
+            if components and a<=components[-1][1]+1e-7:
+                components[-1]=(components[-1][0],max(components[-1][1],b))
+            else:components.append((a,b))
+        if len(components)<2:return {'moved':0,'seconds':0.,'blocked':0}
+        from bisect import bisect_left, bisect_right
+        boundaries=[];shifts=[];removed=0.
+        for (_,left_end),(right_start,_) in zip(components,components[1:]):
+            gap=max(0.,right_start-left_end)
+            removed+=gap
+            boundaries.append(right_start)
+            shifts.append(removed)
+        deltas={}
+        for c in reference:
+            index=bisect_right(boundaries,c.timeline_start+1e-7)-1
+            deltas[c.id]=shifts[index] if index>=0 else 0.
+        owners={}
+        for clip in reference:
+            if clip.group_id:
+                owners.setdefault(clip.group_id,[]).append(clip)
+        planned={}
+        for c in clips:
+            amount=deltas.get(c.caption_anchor_clip_id,deltas.get(c.id))
+            if amount is None:
+                related=owners.get(c.group_id,[])
+                exact=[item for item in related if abs(c.timeline_start-item.timeline_start)<1e-6
+                       and abs(c.timeline_end-item.timeline_end)<1e-6]
+                options={deltas[item.id] for item in exact or related}
+                if len(options)>1:
+                    return {'moved':0,'seconds':0.,'blocked':1}
+                amount=next(iter(options),0.)
+            if amount:
+                if not self.track_is_editable(c.track_id) or c.timeline_start-amount < -1e-7:
+                    return {'moved':0,'seconds':0.,'blocked':1}
+                planned[c.id]=max(0.,round(c.timeline_start-amount,6))
+        if any(not self.track_is_editable(c.track_id) for c in reference):
+            return {'moved':0,'seconds':0.,'blocked':1}
+        moving=set(planned)
+        obstacle_index={}
+        for track_id in {c.track_id for c in clips}:
+            obstacles=sorted((c.timeline_start,c.timeline_end) for c in self.clips
+                             if c.id not in moving and c.track_id==track_id)
+            starts=[];prefix=[];maximum=-math.inf
+            for a,b in obstacles:
+                starts.append(a);maximum=max(maximum,b);prefix.append(maximum)
+            obstacle_index[track_id]=(starts,prefix)
+        for c in clips:
+            if c.id not in planned:continue
+            a=planned[c.id];b=a+c.duration
+            starts,prefix=obstacle_index[c.track_id]
+            index=bisect_left(starts,b)-1
+            if index>=0 and prefix[index]>a+1e-7:
+                return {'moved':0,'seconds':0.,'blocked':1}
+        # Companions moving by different amounts must not collide with one another.
+        by_track={}
+        for c in clips:
+            if c.id in planned:
+                by_track.setdefault(c.track_id,[]).append(c)
+        for members in by_track.values():
+            members.sort(key=lambda c:planned[c.id])
+            for index,left in enumerate(members):
+                for next_index in range(index+1,len(members)):
+                    right=members[next_index]
+                    if planned[right.id]+1e-7>=planned[left.id]+left.duration:
+                        break
+                    if (left.timeline_end<=right.timeline_start+1e-7 or
+                            right.timeline_end<=left.timeline_start+1e-7):
+                        return {'moved':0,'seconds':0.,'blocked':1}
+        for c in clips:
+            if c.id in planned:
+                c.timeline_start=planned[c.id]
+        return {'moved':len(planned),'seconds':round(removed,6),'blocked':0}
+
+    def set_volume_many(self, ids: set[str], volume: float) -> list[str]:
+        volume=float(volume)
+        if not math.isfinite(volume) or not 0.<=volume<=4.:
+            raise ValueError('O volume deve estar entre 0 e 4.')
+        expanded=set(ids)
+        for cid in tuple(expanded):expanded.update(c.id for c in self.linked_av_members(cid))
+        changed=[]
+        for c in self.clips:
+            if c.id in expanded and c.kind in ('audio','video') and self.track_is_editable(c.track_id):
+                if abs(c.volume-volume)>1e-7:c.volume=volume;changed.append(c.id)
+        return changed
+
+    def set_speed_many(self, ids: set[str], speed: float, *, reflow=False) -> list[str]:
+        """Define velocidade absoluta; duration continua (end-start)/speed."""
+        speed=float(speed)
+        if not math.isfinite(speed) or not .25<=speed<=10.:
+            raise ValueError('A velocidade deve estar entre 0,25× e 10×.')
+        expanded=set(ids)
+        groups={c.group_id for c in self.clips if c.id in expanded and c.group_id}
+        expanded.update(c.id for c in self.clips if c.group_id in groups)
+        for cid in tuple(expanded):expanded.update(c.id for c in self.linked_av_members(cid))
+        if any(self.clip(cid) is None or not self.track_is_editable(self.clip(cid).track_id)
+               for cid in expanded):
+            raise ValueError('Há clipes ausentes ou faixas bloqueadas na seleção.')
+        changed_clips=[c for c in self.clips if c.id in expanded and c.kind in ('video','audio')
+                       and abs(c.speed-speed)>=1e-7]
+        changed_ids={c.id for c in changed_clips}
+        events={}
+        for c in changed_clips:
+            old_duration=c.duration;new_duration=(c.end-c.start)/speed
+            delta=old_duration-new_duration
+            if reflow and abs(delta)>1e-7:
+                events.setdefault(c.track_id,[]).append((c.timeline_end,delta))
+        planned_start={}
+        if reflow:
+            for c in self.clips:
+                changes=events.get(c.track_id,())
+                displacement=sum(delta for boundary,delta in changes
+                                 if c.timeline_start>=boundary-1e-7)
+                if abs(displacement)>1e-7:
+                    if not self.track_is_editable(c.track_id):
+                        raise ValueError('O reajuste atingiria uma faixa bloqueada.')
+                    planned_start[c.id]=max(0.,round(c.timeline_start-displacement,6))
+            group_delta={}
+            for c in self.clips:
+                if c.id in planned_start and c.group_id:
+                    delta=planned_start[c.id]-c.timeline_start
+                    previous=group_delta.setdefault(c.group_id,delta)
+                    if abs(previous-delta)>1e-6:
+                        raise ValueError('O reajuste produziria posições divergentes dentro de um grupo.')
+            for c in self.clips:
+                delta=group_delta.get(c.group_id) if c.group_id else None
+                if delta is None or c.id in planned_start:continue
+                if not self.track_is_editable(c.track_id):
+                    raise ValueError('O reajuste atingiria um membro bloqueado de um grupo.')
+                planned_start[c.id]=max(0.,round(c.timeline_start+delta,6))
+        def planned_interval(c):
+            new_speed=(speed if c.id in changed_ids else c.speed)
+            start=planned_start.get(c.id,c.timeline_start)
+            return start,start+(c.end-c.start)/new_speed
+        # A validação ocorre antes da mutação; sobreposições que já existiam
+        # continuam válidas, mas uma sobreposição nova cancela todo o lote.
+        grows=any((c.end-c.start)/speed>c.duration+1e-7 for c in changed_clips)
+        if reflow or grows:
+            rows_by_track={}
+            for c in self.clips:
+                rows_by_track.setdefault(c.track_id,[]).append(c)
+            for track_id,rows in rows_by_track.items():
+                ordered=sorted(rows,key=lambda c:planned_interval(c)[0])
+                active=[]
+                for c in ordered:
+                    start,end=planned_interval(c)
+                    active=[other for other in active if planned_interval(other)[1]>start+1e-7]
+                    for other in active:
+                        old_overlap=(c.timeline_start<other.timeline_end-1e-7 and
+                                     c.timeline_end>other.timeline_start+1e-7)
+                        if not old_overlap:
+                            raise ValueError('A velocidade/reorganização criaria sobreposição em uma faixa. Nenhuma alteração foi aplicada.')
+                    active.append(c)
+        changed=[];caption_map={}
+        for caption in self.clips:
+            if caption.kind=='text' and caption.generated_by=='auto_caption':
+                caption_map.setdefault(caption.caption_anchor_clip_id,[]).append(caption)
+        moved_deltas={}
+        for c in self.clips:
+            if c.id in planned_start:
+                moved_deltas[c.id]=planned_start[c.id]-c.timeline_start
+                c.timeline_start=planned_start[c.id]
+        for c in changed_clips:
+            old=c.speed;c.speed=speed
+            c.keyframes=retime_keyframes(c.keyframes,old/speed)
+            c.fade_in=min(c.fade_in,c.duration);c.fade_out=min(c.fade_out,c.duration)
+            c.audio_fade_in=min(c.audio_fade_in,c.duration);c.audio_fade_out=min(c.audio_fade_out,c.duration)
+            self._sync_auto_captions(c,caption_map.get(c.id,()));changed.append(c.id)
+        for caption in self.clips:
+            delta=moved_deltas.get(caption.caption_anchor_clip_id)
+            if (delta is not None and caption.generated_by=='auto_caption' and
+                    caption.caption_anchor_clip_id not in changed_ids):
+                caption.timeline_start=round(caption.timeline_start+delta,6)
         return changed
 
     def set_speed(self, clip_id: str, speed: float, preserve_end: bool = False) -> bool:
@@ -880,7 +1135,8 @@ class Project:
             left.track_id!=right.track_id or not self.track_is_editable(left.track_id) or
             left.kind not in ('video','image') or right.kind not in ('video','image')):
             return False
-        if style not in ('dissolve','slide','zoom'):
+        from berofel.core.editing import TRANSITION_STYLES
+        if style not in TRANSITION_STYLES:
             raise ValueError('Transição desconhecida.')
         seconds=max(.05,min(float(seconds),left.duration*.45,right.duration*.45))
         left_audio=[];right_audio=[]
@@ -904,14 +1160,17 @@ class Project:
         # Sobrepõe o começo do próximo ao fim do anterior.
         right.timeline_start=max(0,left.timeline_end-seconds)
         self._sync_auto_captions(right)
-        right.fade_in=seconds if style in ('dissolve','zoom') else 0
-        if style == 'slide':
+        right.fade_in=seconds if style in ('dissolve','zoom','zoom-out') else 0
+        if style in ('slide','slide-left','slide-up'):
             from berofel.core.motion import put_keyframe
-            put_keyframe(right,'pos_x',0,right.pos_x+self.width,'ease-out')
-            put_keyframe(right,'pos_x',seconds,right.pos_x,'linear')
-        elif style == 'zoom':
+            axis='pos_y' if style=='slide-up' else 'pos_x'
+            base=getattr(right,axis)
+            offset={'slide':self.width,'slide-left':-self.width,'slide-up':self.height}[style]
+            put_keyframe(right,axis,0,base+offset,'ease-out')
+            put_keyframe(right,axis,seconds,base,'linear')
+        elif style in ('zoom','zoom-out'):
             from berofel.core.motion import put_keyframe
-            put_keyframe(right,'scale',0,max(.05,right.scale*.72),'ease-out')
+            put_keyframe(right,'scale',0,max(.05,right.scale*(.72 if style=='zoom' else 1.28)),'ease-out')
             put_keyframe(right,'scale',seconds,right.scale,'linear')
         left.audio_fade_out=seconds
         right.audio_fade_in=seconds
@@ -935,19 +1194,35 @@ class Project:
         self.markers.sort(key=lambda m:m['time'])
         return record
 
-    def save(self, path: str):
+    def save(self, path: str, *, recovery=None):
+        import os
+        from tempfile import NamedTemporaryFile
+
         p = Path(path).resolve()
         data = dict(version=3, name=self.name, media=self.media, transcripts=self.transcripts,
                     markers=self.markers,ai_coverage=self.ai_coverage,
                     review_queue=self.review_queue,review_title=self.review_title,
                     narration_scripts=self.narration_scripts,
+                    voice_director=self.voice_director,
+                    timelapse_enabled=bool(self.timelapse_enabled),
                     width=self.width, height=self.height, fps=self.fps,
                     tracks=[asdict(t) for t in self.tracks],
                     clips=[c.as_dict() for c in self.clips])
+        if recovery is not None:
+            data={'recovery': recovery, **data}
         p.parent.mkdir(parents=True, exist_ok=True)
-        temp = p.with_name(p.name+'.tmp')
-        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
-        temp.replace(p)
+        temp = None
+        try:
+            with NamedTemporaryFile('w', encoding='utf-8', dir=p.parent,
+                                    prefix='.'+p.name+'.', suffix='.tmp', delete=False) as stream:
+                temp = Path(stream.name)
+                stream.write(json.dumps(data, ensure_ascii=False, indent=None if recovery else 2))
+                stream.flush()
+                os.fsync(stream.fileno())
+            temp.replace(p)
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
         self.path = str(p)
 
     @classmethod
@@ -980,4 +1255,6 @@ class Project:
                    height=data.get('height',720), fps=data.get('fps',30),
                    review_queue=data.get('review_queue',[]),
                    review_title=data.get('review_title',''),
-                   narration_scripts=data.get('narration_scripts',[]))
+                   narration_scripts=data.get('narration_scripts',[]),
+                   voice_director=data.get('voice_director',{}),
+                   timelapse_enabled=bool(data.get('timelapse_enabled',False)))

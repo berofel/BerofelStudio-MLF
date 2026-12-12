@@ -10,10 +10,10 @@ from unittest.mock import MagicMock, patch
 
 try:
     from PySide6.QtCore import QThreadPool, QPoint, QPointF, QSettings, QEventLoop, QTimer, Qt
-    from PySide6.QtGui import QFontDatabase, QWheelEvent
+    from PySide6.QtGui import QFontDatabase, QPixmap, QWheelEvent
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QLabel,
-                                   QMessageBox, QToolButton, QAbstractScrollArea)
+                                   QMessageBox, QPushButton, QToolButton, QAbstractScrollArea)
     from berofel import __version__
     from berofel.ui.actions_panel import ActionsPanel, parse_timecode,format_timecode
     from berofel.ui.clipper_dialog import ClipperDialog
@@ -21,7 +21,9 @@ try:
     from berofel.ui.window import MainWindow, SuggestionsDialog
     from berofel.core.project import Project,Clip
     from berofel.core.motion import put_keyframe
-    from berofel.services.project_recovery import write_autosave_snapshot
+    from berofel.services.project_recovery import recovery_entries, recovery_file, write_autosave_snapshot
+    from berofel.services.action_scope import ScopeSpec, resolve_scope
+    from berofel.services.automatic_cleanup import CutCandidate, EditOptions, EditPlan
 except ImportError:
     QApplication=None
 
@@ -51,6 +53,8 @@ class ActionsUITests(unittest.TestCase):
             'Berofel','BerofelStudio').fileName()).parent
         cls.original_settings_format=QSettings.defaultFormat()
         cls.settings_dir=tempfile.TemporaryDirectory()
+        cls.old_recovery_dir=os.environ.get('BEROFEL_RECOVERY_DIR')
+        os.environ['BEROFEL_RECOVERY_DIR']=str(Path(cls.settings_dir.name)/'recovery')
         QSettings.setDefaultFormat(QSettings.Format.IniFormat)
         QSettings.setPath(QSettings.Format.IniFormat,QSettings.Scope.UserScope,cls.settings_dir.name)
 
@@ -62,57 +66,92 @@ class ActionsUITests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        if cls.old_recovery_dir is None:
+            os.environ.pop('BEROFEL_RECOVERY_DIR',None)
+        else:
+            os.environ['BEROFEL_RECOVERY_DIR']=cls.old_recovery_dir
         QSettings.setPath(QSettings.Format.IniFormat,QSettings.Scope.UserScope,
                           str(cls.original_settings_dir))
         QSettings.setDefaultFormat(cls.original_settings_format)
         cls.settings_dir.cleanup()
 
-    def test_mouse_wheel_scroll_does_not_change_unfocused_controls(self):
-        from PySide6.QtWidgets import QScrollArea, QVBoxLayout, QWidget
-        from berofel.ui.wheel_controls import (WheelGuardComboBox,
-            WheelGuardDoubleSpinBox, WheelGuardSlider)
-        area=QScrollArea();area.resize(260,120)
-        content=QWidget();layout=QVBoxLayout(content)
-        combo=WheelGuardComboBox();combo.addItems(['Português','English','Español'])
-        spin=WheelGuardDoubleSpinBox();spin.setRange(0,10);spin.setValue(5)
-        slider=WheelGuardSlider(Qt.Orientation.Horizontal);slider.setRange(0,10);slider.setValue(5)
-        layout.addWidget(combo);layout.addWidget(spin);layout.addWidget(slider)
-        for _ in range(12):layout.addWidget(QLabel('rolagem'))
-        area.setWidget(content);area.show();self.app.processEvents()
-        area.setFocus();combo.clearFocus();spin.clearFocus();slider.clearFocus()
-        self.assertFalse(combo.hasFocus())
-        area.verticalScrollBar().setValue(0)
-        event=QWheelEvent(QPointF(10,10),QPointF(10,10),QPoint(0,0),QPoint(0,-120),
-            Qt.MouseButton.NoButton,Qt.KeyboardModifier.NoModifier,
-            Qt.ScrollPhase.ScrollUpdate,False)
-        before_index=combo.currentIndex()
-        before_spin=spin.value();before_slider=slider.value()
-        QApplication.sendEvent(combo,event)
-        self.assertEqual(combo.currentIndex(),before_index)
-        QApplication.sendEvent(spin,QWheelEvent(QPointF(10,10),QPointF(10,10),
-            QPoint(0,0),QPoint(0,-120),Qt.MouseButton.NoButton,
-            Qt.KeyboardModifier.NoModifier,Qt.ScrollPhase.ScrollUpdate,False))
-        QApplication.sendEvent(slider,QWheelEvent(QPointF(10,10),QPointF(10,10),
-            QPoint(0,0),QPoint(0,-120),Qt.MouseButton.NoButton,
-            Qt.KeyboardModifier.NoModifier,Qt.ScrollPhase.ScrollUpdate,False))
-        self.assertEqual((combo.currentIndex(),spin.value(),slider.value()),
-                         (before_index,before_spin,before_slider))
-        self.assertGreater(area.verticalScrollBar().value(),0,
-                           'A roda deve continuar rolando o painel sob o controle.')
-        combo.setFocus();self.app.processEvents()
-        QApplication.sendEvent(combo,QWheelEvent(QPointF(10,10),QPointF(10,10),
-            QPoint(0,0),QPoint(0,-120),Qt.MouseButton.NoButton,
-            Qt.KeyboardModifier.NoModifier,Qt.ScrollPhase.ScrollUpdate,False))
-        QApplication.sendEvent(spin,QWheelEvent(QPointF(10,10),QPointF(10,10),
-            QPoint(0,0),QPoint(0,-120),Qt.MouseButton.NoButton,
-            Qt.KeyboardModifier.NoModifier,Qt.ScrollPhase.ScrollUpdate,False))
-        QApplication.sendEvent(slider,QWheelEvent(QPointF(10,10),QPointF(10,10),
-            QPoint(0,0),QPoint(0,-120),Qt.MouseButton.NoButton,
-            Qt.KeyboardModifier.NoModifier,Qt.ScrollPhase.ScrollUpdate,False))
-        self.assertEqual((combo.currentIndex(),spin.value(),slider.value()),
-                         (before_index,before_spin,before_slider),
-                         'Foco no controle não deve habilitar alteração pela roda.')
-        area.close()
+    def test_mouse_wheel_is_inert_over_editor_controls_even_in_dialogs(self):
+        from PySide6.QtWidgets import (
+            QComboBox, QDial, QDoubleSpinBox, QLineEdit, QScrollArea, QSlider,
+            QSpinBox, QTabBar, QVBoxLayout, QWidget,
+        )
+        win=MainWindow()
+        dialog=QDialog(win)
+        try:
+            box=QVBoxLayout(dialog)
+            area=QScrollArea();box.addWidget(area)
+            dialog.resize(360,420)
+            content=QWidget();content.setFixedSize(560,1000)
+            layout=QVBoxLayout(content)
+            space=QLabel('Área livre');layout.addWidget(space)
+            combo=QComboBox();combo.addItems(['Português','English','Español'])
+            spin=QSpinBox();spin.setRange(0,10);spin.setValue(5)
+            decimal=QDoubleSpinBox();decimal.setRange(0,10);decimal.setValue(5.)
+            slider=QSlider(Qt.Orientation.Horizontal);slider.setRange(0,10);slider.setValue(5)
+            dial=QDial();dial.setRange(0,10);dial.setValue(5);dial.setFixedHeight(44)
+            tabs=QTabBar();tabs.addTab('A');tabs.addTab('B')
+            check=QCheckBox('Ativar')
+            button=QPushButton('Aplicar')
+            text_box=QLineEdit('Texto')
+            activate=MagicMock();button.clicked.connect(activate)
+            cases=((combo,combo.currentIndex),(spin,spin.value),(decimal,decimal.value),
+                   (slider,slider.value),(dial,dial.value),(tabs,tabs.currentIndex),
+                   (check,check.isChecked),(button,lambda:activate.call_count),
+                   (text_box,text_box.text))
+            for widget,_ in cases:layout.addWidget(widget)
+            layout.addStretch(1)
+            area.setWidget(content)
+            dialog.show()
+            self.app.processEvents()
+            bar=area.verticalScrollBar()
+            side=area.horizontalScrollBar()
+            self.assertGreater(bar.maximum(),0)
+            self.assertGreater(side.maximum(),0)
+
+            def wheel(target, hovered, *, modifier=Qt.KeyboardModifier.NoModifier, pixel=None):
+                at=hovered.mapToGlobal(hovered.rect().center())
+                self.app.sendEvent(target,QWheelEvent(QPointF(target.mapFromGlobal(at)),QPointF(at),
+                    pixel or QPoint(),QPoint() if pixel else QPoint(0,-120),
+                    Qt.MouseButton.NoButton,modifier,Qt.ScrollPhase.ScrollUpdate,False))
+
+            for widget,value in cases:
+                with self.subTest(widget=type(widget).__name__):
+                    before=value()
+                    text_box.setFocus()
+                    wheel(widget,widget)
+                    widget.setFocus()
+                    wheel(widget,widget)
+                    wheel(widget,widget,pixel=QPoint(0,-45))
+                    wheel(widget,widget,modifier=Qt.KeyboardModifier.ShiftModifier)
+                    wheel(widget,widget,modifier=Qt.KeyboardModifier.ControlModifier)
+                    self.assertEqual(value(),before)
+                    self.assertEqual((bar.value(),side.value()),(0,0))
+
+            button.setEnabled(False)
+            # A wheel over a disabled control can be delivered to its panel.
+            wheel(area.viewport(),button)
+            wheel(area.viewport(),button,modifier=Qt.KeyboardModifier.ControlModifier)
+            self.assertEqual((bar.value(),side.value()),(0,0))
+            button.setEnabled(True)
+            QTest.mouseClick(button,Qt.MouseButton.LeftButton)
+            activate.assert_called_once()
+            QTest.keyClick(combo,Qt.Key.Key_Down)
+            self.assertEqual(combo.currentIndex(),1)
+            wheel(area.viewport(),space,modifier=Qt.KeyboardModifier.ControlModifier)
+            self.assertGreater(side.value(),0)
+            self.assertEqual(bar.value(),0)
+            scrolled=side.value()
+            wheel(area.viewport(),space)
+            self.assertGreater(bar.value(),0)
+            self.assertEqual(side.value(),scrolled)
+        finally:
+            dialog.close()
+            win.close()
 
     def test_timeline_context_menu_selects_clicked_clip_and_keeps_stable_multiselection(self):
         from berofel.ui import timeline as timeline_module
@@ -210,6 +249,147 @@ class ActionsUITests(unittest.TestCase):
             self.assertEqual(reopened.clips[0].source,str(wav_path.resolve()))
         win.close()
 
+    def test_chroma_delimit_button_uses_original_frame_and_saves_dragged_region(self):
+        from PIL import Image
+        from berofel.services.chroma_key import supports_contour
+        from berofel.services.ffmpeg import supports_filter
+        if not supports_contour(supports_filter):
+            self.skipTest('FFmpeg sem os filtros de contorno.')
+        with tempfile.TemporaryDirectory() as folder:
+            source=Path(folder)/'imagem original.png'
+            Image.new('RGB',(210,130),'blue').save(source)
+            win=MainWindow()
+            try:
+                win.project=Project(width=320,height=160)
+                clip=win.project.add_clip(Clip(str(source),0,2,kind='image',
+                                              track_id=win.project.tracks[0].id,
+                                              scale=.5,crop_left=.20,rotation=12.))
+                win.refresh([clip.id])
+                win.open_color_controls()
+                win.show()
+                button=next(w for w in win.props_scroll.findChildren(QPushButton)
+                            if w.text()=='Delimitar área do Chroma Key…')
+                button.click()
+                view=win.preview_image
+                loop=QEventLoop()
+                poll=QTimer(win)
+                poll.timeout.connect(lambda:loop.quit() if view.region_mode else None)
+                poll.start(20)
+                QTimer.singleShot(6000,loop.quit)
+                if not view.region_mode:
+                    loop.exec()
+                poll.stop()
+                self.assertTrue(view.region_mode)
+                self.assertEqual(view.pixmap.size().toTuple(),(210,130))
+                x,y,w,h=view._image_geometry()
+                start=QPointF(x+.20*w,y+.24*h).toPoint()
+                end=QPointF(x+.72*w,y+.78*h).toPoint()
+                QTest.mousePress(view,Qt.MouseButton.LeftButton,pos=start)
+                QTest.mouseMove(view,end)
+                QTest.mouseRelease(view,Qt.MouseButton.LeftButton,pos=end)
+                self.assertTrue(clip.chroma_enabled)
+                self.assertEqual(clip.chroma_region_method,'edges')
+                for actual,expected in zip(clip.chroma_region,(.20,.24,.72,.78),strict=True):
+                    self.assertAlmostEqual(actual,expected,delta=.02)
+                self.assertEqual((clip.crop_left,clip.scale,clip.rotation),(.20,.5,12.))
+                win.undo()
+                self.assertFalse(win.project.clip(clip.id).chroma_region)
+                self.assertFalse(win.project.clip(clip.id).chroma_enabled)
+            finally:
+                win.close()
+
+    def test_timeline_chroma_button_links_existing_blocks_and_selects_fill_for_resize(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as folder:
+            source=Path(folder)/'imagem usada em dois blocos.png'
+            Image.new('RGB',(160,90),'green').save(source)
+            win=MainWindow()
+            try:
+                win.project=Project(width=160,height=90)
+                host=win.project.add_clip(Clip(str(source),0,4,kind='image',
+                                              track_id=win.project.tracks[1].id,chroma_enabled=True))
+                fill=win.project.add_clip(Clip(str(source),0,2,kind='image',timeline_start=1.,
+                                              track_id=win.project.tracks[0].id,scale=.75))
+                win.refresh([])
+                win.show()
+                self.app.processEvents()
+                lane=win.timeline.view
+                for cid,modifiers in ((host.id,Qt.KeyboardModifier.NoModifier),
+                                      (fill.id,Qt.KeyboardModifier.ControlModifier)):
+                    item=lane.items_by_id[cid]
+                    position=lane.mapFromScene(item.mapToScene(item.rect().center()))
+                    QTest.mouseClick(lane.viewport(),Qt.MouseButton.LeftButton,modifiers,pos=position)
+                self.assertEqual(set(win.selected_ids),{host.id,fill.id})
+                button=next(w for w in win.findChildren(QToolButton)
+                            if w.accessibleName()=='Vincular ao Chroma Key')
+                button.click()
+                self.assertEqual(host.chroma_fill_clip_id,fill.id)
+                self.assertEqual(host.chroma_fill_anchor,1.)
+                self.assertEqual(win.selected_ids,[fill.id])
+                self.assertIn('bloco de preenchimento',win.timeline.view.items_by_id[fill.id].toolTip())
+                view=win.preview_image
+                center,scale,_,w,h=view._selection_geometry()
+                edge=center+QPointF(.45*w*scale,.45*h*scale)
+                target=center+(edge-center)*.55
+                QTest.mousePress(view,Qt.MouseButton.LeftButton,pos=edge.toPoint())
+                QTest.mouseMove(view,target.toPoint())
+                QTest.mouseRelease(view,Qt.MouseButton.LeftButton,pos=target.toPoint())
+                self.assertLess(fill.scale,.68)
+                self.assertGreater(fill.scale,.45)
+                self.assertLess(fill.pos_x,0)
+                self.assertEqual(host.scale,1.)
+                win.refresh([host.id])
+                remove=next(w for w in win.props_scroll.findChildren(QPushButton)
+                            if w.text()=='Desvincular bloco')
+                remove.click()
+                self.assertEqual(host.chroma_fill_clip_id,'')
+                win.undo()
+                self.assertEqual(win.project.clip(host.id).chroma_fill_clip_id,fill.id)
+                self.assertEqual(len(win.project.clips),2)
+            finally:
+                win.close()
+
+    def test_chroma_fill_buttons_attach_remove_and_restore_with_undo(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            source=root/'chroma.png'
+            fill=root/'preenchimento azul.png'
+            Image.new('RGB',(160,90),'green').save(source)
+            Image.new('RGB',(160,90),'blue').save(fill)
+            win=MainWindow()
+            try:
+                win.project=Project(width=160,height=90)
+                clip=win.project.add_clip(Clip(str(source),1,3,kind='image',
+                                              track_id=win.project.tracks[0].id))
+                win.refresh([clip.id])
+                win.open_color_controls()
+
+                def button(label):
+                    return next(w for w in win.props_scroll.findChildren(QPushButton)
+                                if w.text()==label and not w.isHidden())
+
+                with patch('berofel.ui.window.QFileDialog.getOpenFileName',return_value=(str(fill),'')):
+                    button('Adicionar imagem ou vídeo ao recorte…').click()
+                self.assertEqual(len(win.project.clips),1)
+                self.assertTrue(clip.chroma_enabled)
+                self.assertEqual(clip.chroma_fill_source,str(fill.resolve()))
+                self.assertEqual((clip.chroma_fill_kind,clip.chroma_fill_anchor),('image',1.))
+                self.assertFalse(clip.keyframes)
+                path=root/'test.bfsproj'
+                win.project.save(path)
+                restored=Project.load(path).clip(clip.id)
+                self.assertEqual(restored.chroma_fill_source,str(fill.resolve()))
+                self.assertEqual(restored.chroma_fill_anchor,1.)
+
+                button('Remover preenchimento do recorte').click()
+                self.assertTrue(clip.chroma_enabled)
+                self.assertFalse(clip.chroma_fill_source)
+                win.undo()
+                self.assertEqual(win.project.clip(clip.id).chroma_fill_source,str(fill.resolve()))
+            finally:
+                win.close()
+
     def test_clip_edit_shortcuts_do_not_capture_text_field_commands(self):
         win=MainWindow()
         try:
@@ -256,6 +436,26 @@ class ActionsUITests(unittest.TestCase):
         dialog=ClipperDialog()
         self.assertEqual(dialog.options().min_seconds,15.)
         self.assertEqual(dialog.options().max_seconds,60.)
+        self.assertFalse(dialog.options().analyze_visual)
+        self.assertEqual(dialog.options().min_score,0.)
+        self.assertIn('Aulas',[dialog.profile.itemText(i)
+                               for i in range(dialog.profile.count())])
+        self.assertIn('Personalizado',[dialog.profile.itemText(i)
+                                      for i in range(dialog.profile.count())])
+        dialog.visual_analysis.setChecked(True)
+        self.assertTrue(dialog.options().analyze_visual)
+        dialog.visual_analysis.setChecked(False)
+        dialog.minimum_score.setValue(72)
+        self.assertEqual(dialog.options().min_score,72.)
+        dialog.minimum_score.setValue(0)
+        self.assertIsNone(dialog.options().score_weights)
+        dialog.weight_group.setChecked(True)
+        weights=dialog.options().score_weights
+        self.assertAlmostEqual(sum(weights.values()),1.,places=2)
+        dialog.score_weight_controls['hook'].setValue(100.)
+        self.assertEqual(dialog.options().score_weights['hook'],1.)
+        dialog.profile.setCurrentText('Podcast')
+        self.assertEqual(dialog.score_weight_controls['hook'].value(),20.)
         candidate={'id':'candidate-1','clip_id':'clip-1','title':'Teste',
             'source_start':1.,'source_end':8.,'duration':7.,'score':74.,
             'text':'Uma fala de teste.','reasons':['Fecha em limite de frase'],
@@ -271,6 +471,8 @@ class ActionsUITests(unittest.TestCase):
                           {'start_ms':3000,'end_ms':4500,'text':'de'},
                           {'start_ms':4500,'end_ms':6000,'text':'teste.'}]}
         dialog.set_results({'candidates':[candidate],'events':[],'stats':{}})
+        self.assertEqual(dialog.table.columnCount(),6)
+        self.assertEqual(dialog.table.item(0,3).text(),'Uma fala de teste')
         self.assertEqual(dialog.selected_candidates(),[])
         dialog.select_all.click()
         self.assertEqual(dialog.selected_candidates()[0]['id'],'candidate-1')
@@ -278,12 +480,30 @@ class ActionsUITests(unittest.TestCase):
         adjusted=dialog.selected_candidates()[0]
         self.assertEqual(adjusted['source_start'],1.1)
         self.assertTrue(adjusted['score_adjusted'])
+        self.assertEqual(dialog.table.item(0,3).text(),adjusted['suggested_title'])
         self.assertTrue(any('nota original não foi recalculada' in warning
                             for warning in adjusted['warnings']))
         previews=[];dialog.preview_requested.connect(previews.append)
         dialog.table.selectRow(0);dialog.preview_button.click()
         self.assertEqual(previews[0]['id'],'candidate-1')
         dialog.close();panel.close()
+
+    def test_clipper_results_explain_separate_ranking_and_feature_cache_hits(self):
+        dialog=ClipperDialog()
+        candidate={'id':'cache-candidate','clip_id':'clip-1','title':'Cache',
+            'source_start':1.,'source_end':8.,'duration':7.,'score':74.,
+            'suggested_title':'Resultado','text':'Um resultado completo.',
+            'reasons':['Fecha em limite de frase'],'warnings':[],'events':[],
+            'audio_available':True,'score_components':{'hook':.7},
+            'evidence_coverage':.8,'start_ms':1000,'end_ms':8000,
+            'min_duration_ms':3000,'max_duration_ms':10000,
+            'start_choices':[],'end_choices':[],'word_spans':[]}
+        dialog.set_results({'candidates':[candidate],'events':[],
+            'stats':{'result_cache_hits':2,'feature_cache_hits':1,
+                     'cache_misses':0,'cache_hits':3}})
+        self.assertIn('cache ranking 2 hit(s)',dialog.status.text())
+        self.assertIn('sinais 1 hit(s)',dialog.status.text())
+        dialog.close()
 
     def test_clipador_inserts_selected_source_interval_non_destructively_with_undo(self):
         import wave
@@ -361,11 +581,129 @@ class ActionsUITests(unittest.TestCase):
             self.assertEqual(analyze.call_args.args[1],words)
             dialog.close();win.close()
 
-    def test_custom_voice_panel_defaults_to_full_clone_backend_and_keeps_other_profiles(self):
-        with patch('berofel.services.qwen3_native_tts.is_ready',return_value=True):
+    def test_clipador_ui_accepts_audio_without_transcript_without_starting_parakeet(self):
+        from unittest.mock import patch
+        from berofel.core.project import Clip
+        win=MainWindow()
+        with tempfile.TemporaryDirectory(prefix='bfs_clipper_ui_event_only_') as folder:
+            source=Path(folder)/'untranscribed.wav'
+            source.write_bytes(b'audio fixture')
+            clip=win.project.add_clip(Clip(str(source),0.,6.,kind='audio',
+                track_id=win.project.tracks[-1].id))
+            win.refresh([clip.id])
+            with patch('berofel.ui.window.QMessageBox.information') as information:
+                win.open_clipper()
+            dialog=win._clipper_dialog
+            self.assertIsNotNone(dialog)
+            information.assert_not_called()
+            self.assertEqual(dialog._clipper_context['clips'][0].id,clip.id)
+            self.assertEqual(dialog._clipper_context['words'],[])
+            self.assertIn('solicitar a transcrição Parakeet',dialog.status.text())
+            self.assertTrue(dialog.transcribe_button.isVisible())
+            dialog.minimum.setValue(3);dialog.maximum.setValue(5)
+            with patch('berofel.ui.window.analyze_clip_candidates',return_value={
+                    'clips':[],'candidates':[],'events':[],
+                    'stats':{'elapsed_seconds':.01,'cache_hits':0,'cache_misses':1,
+                             'decoded_seconds':6.,'candidate_count':0,'rss_mb':None}}) as analyze, \
+                 patch('berofel.services.parakeet_asr.transcribe_file') as parakeet:
+                dialog._analyze()
+                deadline=time.monotonic()+5
+                while time.monotonic()<deadline and dialog.cancel_button.isEnabled():
+                    QTest.qWait(25)
+            analyze.assert_called_once()
+            self.assertEqual(analyze.call_args.args[0][0].id,clip.id)
+            self.assertEqual(analyze.call_args.args[1],[])
+            parakeet.assert_not_called()
+            self.assertIn('sem nova transcrição',dialog.status.text())
+            report={'source':str(source.resolve()),'start':0.,'end':6.,'words':[
+                {'id':'p1','source':str(source.resolve()),'source_start':.2,
+                 'source_end':.5,'text':'teste','probability':None}]}
+            with patch('berofel.ui.window.run_analysis',return_value={'reports':[report]}) as transcribe:
+                dialog.transcribe_button.click()
+                deadline=time.monotonic()+5
+                while time.monotonic()<deadline and dialog.cancel_button.isEnabled():
+                    QTest.qWait(25)
+            transcribe.assert_called_once()
+            self.assertEqual(transcribe.call_args.kwargs['mode'],'transcribe')
+            self.assertEqual(transcribe.call_args.kwargs['known_words'],{})
+            self.assertEqual([word['text'] for word in win.project.transcripts],['teste'])
+            self.assertFalse(dialog.transcribe_button.isVisible())
+            self.assertIn('serão reutilizados',dialog.status.text())
+            dialog.close();win.close()
+
+    def test_clipador_ui_labels_event_only_candidates_and_keeps_time_trims(self):
+        dialog=ClipperDialog()
+        candidate={'id':'event-1','clip_id':'clip-1','title':'Gameplay',
+            'source_start':4.,'source_end':16.,'source_duration':12.,
+            'duration':6.,'playback_rate':2.,'score':60.,
+            'text':'','transcript_available':False,
+            'suggested_title':'Mudança visual detectada',
+            'reasons':['Sem transcrição persistida; candidato baseado somente em sinais observados'],
+            'warnings':['Sem transcrição salva: revisar o acontecimento e os limites manualmente.'],
+            'events':[{'kind':'cached_thumbnail_change'}],
+            'audio_available':False,'checked':False,'start_ms':4000,'end_ms':16000,
+            'min_duration_ms':8000,'max_duration_ms':16000,
+            'score_components':{'audio':None,'visual':1.},'spectral_novelty':.63,
+            'evidence_coverage':.2,
+            'start_choices':[{'ms':3000,'word':'evento ± tempo'},
+                             {'ms':4000,'word':'evento ± tempo'}],
+            'end_choices':[{'ms':16000,'word':'evento ± tempo'},
+                           {'ms':17000,'word':'evento ± tempo'}],
+            'word_spans':[]}
+        dialog.set_results({'candidates':[candidate],'events':[],'stats':{}})
+        self.assertEqual(dialog.table.item(0,3).text(),'Mudança visual detectada')
+        self.assertIn('Fonte 4.00–16.00s · timeline 6.0s · 2×',
+                      dialog.table.item(0,2).text())
+        self.assertIn('Sem transcrição',dialog.table.item(0,4).text())
+        self.assertTrue(dialog.start_boundary.isEnabled())
+        self.assertIn('novidade espectral 0.63',dialog.table.item(0,5).text())
+        dialog.start_boundary.setCurrentIndex(dialog.start_boundary.findData(3000))
+        adjusted=dialog.table.item(0,0).data(Qt.ItemDataRole.UserRole)
+        self.assertEqual(adjusted['source_start'],3.)
+        self.assertEqual(adjusted['duration'],6.5)
+        self.assertEqual(adjusted['source_duration'],13.)
+        self.assertEqual(adjusted['suggested_title'],'Mudança visual detectada')
+        self.assertTrue(any('por tempo' in warning for warning in adjusted['warnings']))
+        transcript_gap=dict(candidate,transcript_present=True)
+        dialog.set_results({'candidates':[transcript_gap],'events':[],'stats':{}})
+        self.assertIn('Sem palavras do Parakeet',dialog.table.item(0,4).text())
+        dialog.close()
+
+    def test_clipper_displays_cached_thumbnail_without_requesting_frame_decode(self):
+        class CachedThumbnail:
+            def __init__(self,path):self.path=path;self.request=None
+            def get_thumb(self,source,at,request=True):
+                self.request=request
+                return str(self.path)
+        with tempfile.TemporaryDirectory(prefix='bfs_clip_cached_thumb_') as folder:
+            thumb_path=Path(folder)/'frame.jpg'
+            thumb=QPixmap(12,8);thumb.fill(Qt.GlobalColor.darkBlue)
+            self.assertTrue(thumb.save(str(thumb_path),'JPG'))
+            provider=CachedThumbnail(thumb_path)
+            dialog=ClipperDialog();dialog.set_thumbnail_provider(provider)
+            candidate={'id':'candidate-1','clip_id':'clip-1','title':'Vídeo',
+                'source':'video.mp4','source_start':3.,'source_end':13.,
+                'duration':10.,'score':75.,'suggested_title':'Resultado',
+                'text':'A conclusão do vídeo.', 'transcript_available':True,
+                'reasons':[],'warnings':[],'events':[],
+                'score_components':{},'evidence_coverage':.5,
+                'start_ms':3000,'end_ms':13000,'min_duration_ms':3000,
+                'max_duration_ms':60000,'start_choices':[],'end_choices':[],
+                'word_spans':[]}
+            dialog.set_results({'candidates':[candidate],'events':[],'stats':{}})
+            self.assertFalse(provider.request)
+            self.assertFalse(dialog.table.item(0,3).icon().isNull())
+            self.assertIn('já estava em cache',dialog.table.item(0,3).toolTip())
+            dialog.close()
+
+    def test_custom_voice_panel_keeps_original_manual_and_other_profiles_available(self):
+        with patch('berofel.services.qwen3_purec_tts.is_ready',return_value=False), \
+             patch('berofel.services.qwen3_native_tts.is_ready',return_value=True):
             panel=NarrationPanel()
         panel.voice.setCurrentIndex(panel.voice.findData('__custom__'))
+        panel.clone_engine.setCurrentIndex(panel.clone_engine.findData('qwen3-tts-local'))
         self.assertEqual(panel.clone_engine.currentData(),'qwen3-tts-local')
+        self.assertIn('Manual · Original',panel.clone_engine.currentText())
         self.assertGreaterEqual(panel.clone_engine.findData('qwen3-tts-local'),0)
         self.assertGreaterEqual(panel.clone_engine.findData('qwen3-tts-native-q4'),0)
         self.assertGreaterEqual(panel.clone_engine.findData('qwen3-tts-native-q4-balanced'),0)
@@ -940,6 +1278,11 @@ class ActionsUITests(unittest.TestCase):
         self.assertEqual([index for index,check in enumerate(dialog.checks) if check.isChecked()],[0])
         self.assertIn('revisar individualmente',dialog.checks[1].text())
         dialog.checks[1].setChecked(True)  # explicit human decision is allowed
+        mark_visible=next(button for button in dialog.findChildren(QPushButton)
+                          if 'Marcar visíveis' in button.text())
+        mark_visible.click()
+        self.assertEqual(len(dialog.accepted_findings()),2)
+        dialog._set_all(True)
         self.assertEqual(len(dialog.accepted_findings()),2)
         dialog.close()
 
@@ -1009,6 +1352,110 @@ class ActionsUITests(unittest.TestCase):
                              [(0,5,1),(5,9,2),(9,20,1)])
             self.assertAlmostEqual(pieces[-1].timeline_start,7.)
             self.assertIn('1 aceleração',win.statusBar().currentMessage())
+        finally:
+            win.close();self.app.processEvents()
+
+    def test_duration_review_applies_safe_visible_cut_and_keeps_protected_cut_pending(self):
+        win=MainWindow()
+        try:
+            win.project=Project(fps=25)
+            clip=win.project.add_clip(Clip('source.mp4',0,10,track_id=win.project.tracks[0].id))
+            common={'clip_id':clip.id,'title':'Pausa','type':'silencio','_bce_current':True}
+            safe=dict(common,a=1.,b=2.,candidate_id='duration:safe')
+            protected=dict(common,a=5.,b=7.,candidate_id='duration:protected',_bce_review={
+                'units':[(5500,6500,True)],'review':[],
+                'protected':[0],'timing':[],'edges':[],
+            })
+
+            def approve(dialog):
+                mark_visible=next(button for button in dialog.findChildren(QPushButton)
+                                  if 'Marcar visíveis' in button.text())
+                mark_visible.click()
+                self.assertEqual(len(dialog.accepted_findings()),2)
+                return QDialog.DialogCode.Accepted
+
+            def run_inline(worker,callback,**kwargs):
+                callback(worker(None))
+
+            with patch.object(SuggestionsDialog,'exec',new=approve), \
+                 patch.object(win,'_task',side_effect=run_inline), \
+                 patch.object(win,'_autosave'), patch.object(QMessageBox,'warning') as warning:
+                win._review([safe,protected],'Limpeza')
+            warning.assert_not_called()
+            self.assertAlmostEqual(win.project.duration,9.)
+            self.assertEqual([(part.start,part.end) for part in win.project.clips],[(0.,1.),(2.,10.)])
+            waiting,=win.project.review_queue
+            self.assertFalse(waiting['checked'])
+            self.assertIn('fala protegida',waiting['_review_block_reason'])
+            self.assertEqual(win._pending_review_findings,win.project.review_queue)
+            self.assertIn('bloqueada',win.statusBar().currentMessage())
+            win.undo()
+            self.assertEqual(win.project.duration,10.)
+            self.assertEqual(len(win._pending_review_findings),2)
+            win.redo()
+            self.assertEqual(len(win._pending_review_findings),1)
+        finally:
+            win.close();self.app.processEvents()
+
+    def test_automatic_cleanup_button_unites_900_proposals_without_review_and_one_undo(self):
+        win=MainWindow()
+        try:
+            win.project=Project(fps=25)
+            clip=win.project.add_clip(Clip('source.mp4',0,3000,track_id=win.project.tracks[0].id))
+            selected,targets=resolve_scope(win.project,ScopeSpec(mode='project'))
+            batch=[]
+            for index in range(300):
+                start=index*10+2
+                for offset,module in ((0.,'silence'),(2.,'filler'),(3.,'context')):
+                    batch.append(CutCandidate(clip.id,start+offset,start+offset+3.,module,(),95,
+                                              module,f'{index}-{module}',
+                                              requires_individual_review=module=='context'))
+            plan=EditPlan(EditOptions(remove_silences=True,remove_fillers=True,analyze_context=True),batch)
+            win.actions_panel.set_actions(('silence','fillers','context'))
+            win.actions_panel.batch_button.setEnabled(True)
+            def run_inline(worker,callback,**kwargs):
+                callback(worker(None))
+            with patch.object(win.actions_panel,'selection',return_value=(selected,targets)), \
+                 patch.object(win,'_task',side_effect=run_inline), \
+                 patch.object(win,'_review',side_effect=AssertionError('Abriu revisão')), \
+                 patch('berofel.ui.window.analyze_automatic_cleanup',return_value=plan) as analyze:
+                win.actions_panel.batch_button.click()
+            analyze.assert_called_once()
+            self.assertFalse(analyze.call_args.kwargs['sequence_duration'])
+            self.assertEqual(analyze.call_args.kwargs['director_pins'],{})
+            self.assertEqual(len(win.history),1)
+            self.assertEqual(win._last_cleanup_metrics['cuts'],300)
+            self.assertEqual(len(win.project.clips),301)
+            self.assertAlmostEqual(win.project.duration,1200.)
+            win.undo()
+            self.assertEqual(win.project.duration,3000.)
+            self.assertEqual(len(win.project.clips),1)
+            win.redo()
+            self.assertEqual(win.project.duration,1200.)
+        finally:
+            win.close();self.app.processEvents()
+
+    def test_direct_cleanup_does_not_publish_after_a_timeline_edit(self):
+        win=MainWindow()
+        try:
+            win.project=Project(fps=25)
+            clip=win.project.add_clip(Clip('source.mp4',0,10,track_id=win.project.tracks[0].id))
+            selected,targets=resolve_scope(win.project,ScopeSpec(mode='project'))
+            plan=EditPlan(EditOptions(),[CutCandidate(clip.id,2.,4.,'Pausa',(),95,'silence','pause')])
+
+            def concurrent_edit(worker,callback,**kwargs):
+                result=worker(None)
+                clip.timeline_start=1.
+                callback(result)
+
+            with patch.object(win.actions_panel,'selection',return_value=(selected,targets)), \
+                 patch.object(win,'_task',side_effect=concurrent_edit), \
+                 patch('berofel.ui.window.analyze_automatic_cleanup',return_value=plan):
+                win.execute_automatic_cleanup(('silence',),direct_apply=True)
+            self.assertEqual(len(win.history),0)
+            self.assertEqual(win.project.clips,[clip])
+            self.assertEqual(win.project.duration,11.)
+            self.assertIn('Nenhuma edição',win.statusBar().currentMessage())
         finally:
             win.close();self.app.processEvents()
 
@@ -1155,6 +1602,52 @@ class ActionsUITests(unittest.TestCase):
         self.assertEqual(win.library.marker_list.count(),len(win.project.markers))
         win.close()
 
+    def test_timeline_selection_opens_inspector_and_clip_gain_uses_decibels(self):
+        from PySide6.QtWidgets import QDoubleSpinBox
+        win=MainWindow()
+        try:
+            track=win.project.tracks[0].id
+            audio=win.project.add_clip(Clip('audio.wav',0,3,track_id=track,kind='audio'))
+            caption=win.project.add_clip(Clip('',0,2,track_id=track,kind='text',text='Legenda'))
+            win.refresh([])
+            win.side_tabs.setCurrentWidget(win.actions_panel)
+            win.timeline.view.items_by_id[audio.id].setSelected(True)
+            self.assertIs(win.side_tabs.currentWidget(),win.props_scroll)
+            gain=win.props_scroll.findChild(QDoubleSpinBox,'clipGainDb')
+            self.assertEqual(gain.value(),0.)
+            gain.setValue(-6.)
+            gain.editingFinished.emit()
+            self.assertAlmostEqual(audio.volume,10**(-6/20))
+            win.timeline.view.scene().clearSelection()
+            win.timeline.view.items_by_id[caption.id].setSelected(True)
+            self.assertIs(win.side_tabs.currentWidget(),win.props_scroll)
+            self.assertIs(win.preview_image.selection,caption)
+        finally:
+            win.close()
+
+    def test_caption_drag_uses_clean_picture_instead_of_composited_picture(self):
+        from PySide6.QtGui import QColor
+        from berofel.ui.window import PreviewImage
+        preview=PreviewImage()
+        preview.resize(320,180)
+        composed=QPixmap(320,180)
+        composed.fill(QColor('#a10000'))
+        clean=QPixmap(320,180)
+        clean.fill(QColor('#0000a1'))
+        preview.pixmap=composed
+        preview.set_selection(Clip('',0,2,kind='text',text='Legenda'),320,180)
+        preview.show()
+        try:
+            QTest.mousePress(preview,Qt.MouseButton.LeftButton,pos=QPoint(160,90))
+            self.assertEqual(preview.grab().toImage().pixelColor(1,178).name(),'#a10000')
+            preview.caption_background=clean
+            QTest.mouseMove(preview,QPoint(160,125))
+            self.assertEqual(preview.grab().toImage().pixelColor(1,178).name(),'#0000a1')
+            QTest.mouseRelease(preview,Qt.MouseButton.LeftButton,pos=QPoint(160,125))
+            self.assertEqual(preview.grab().toImage().pixelColor(1,178).name(),'#a10000')
+        finally:
+            preview.close()
+
     def test_caption_library_opens_docked_editor_without_modal_dialog(self):
         from unittest.mock import patch
         win=MainWindow()
@@ -1242,11 +1735,12 @@ class ActionsUITests(unittest.TestCase):
         win=MainWindow()
         try:
             self.assertIn('transitions',win.library.nav_buttons)
-            self.assertEqual(len(win.library.transition_buttons),3)
+            self.assertEqual(len(win.library.transition_buttons),6)
             win.open_transitions()
             self.assertEqual(win.library.stack.currentIndex(),2)
             self.assertEqual([button.text() for button in win.library.transition_buttons],
-                             ['Dissolvência','Deslizar da direita','Zoom suave'])
+                             ['Dissolvência','Deslizar da direita','Zoom suave',
+                              'Deslizar da esquerda','Deslizar de baixo','Afastar em zoom'])
         finally:
             win.close()
 
@@ -1274,50 +1768,76 @@ class ActionsUITests(unittest.TestCase):
         finally:
             win.close()
 
-    def test_timeline_wheel_over_track_headers_and_page_buttons_scroll_horizontally(self):
+    def test_timeline_wheel_scrolls_vertically_and_ctrl_scrolls_horizontally(self):
         win=MainWindow()
         try:
             win.show();self.app.processEvents()
             view=win.timeline.view
             view.scene_.setSceneRect(0,0,5000,700)
+            view.setSceneRect(view.scene_.sceneRect())
             bar=view.horizontalScrollBar()
             self.assertGreater(bar.maximum(),0)
             bar.setValue(250)
-            event=QWheelEvent(QPointF(10,10),QPointF(10,10),QPoint(0,0),QPoint(0,-120),
+            vertical=view.verticalScrollBar()
+            self.assertGreater(vertical.maximum(),0)
+            target=win.timeline.headers.viewport()
+            at=QPoint(10,10)
+            global_at=QPointF(target.mapToGlobal(at))
+            event=QWheelEvent(QPointF(at),global_at,QPoint(),QPoint(0,-120),
                               Qt.MouseButton.NoButton,Qt.KeyboardModifier.NoModifier,
                               Qt.ScrollPhase.ScrollUpdate,False)
-            win.timeline.headers.wheelEvent(event)
+            self.app.sendEvent(target,event)
+            self.assertGreater(vertical.value(),0)
+            self.assertEqual(bar.value(),250)
+            top=vertical.value()
+            ctrl=QWheelEvent(QPointF(at),global_at,QPoint(),QPoint(0,-120),
+                              Qt.MouseButton.NoButton,Qt.KeyboardModifier.ControlModifier,
+                              Qt.ScrollPhase.ScrollUpdate,False)
+            self.app.sendEvent(target,ctrl)
             self.assertGreater(bar.value(),250)
+            self.assertEqual(vertical.value(),top)
             before=bar.value()
+            shifted=QWheelEvent(QPointF(at),global_at,QPoint(),QPoint(0,-120),
+                              Qt.MouseButton.NoButton,Qt.KeyboardModifier.ShiftModifier,
+                              Qt.ScrollPhase.ScrollUpdate,False)
+            self.app.sendEvent(target,shifted)
+            self.assertGreater(vertical.value(),top)
+            self.assertEqual(bar.value(),before)
             win.pan_timeline_page(-1)
             self.assertLess(bar.value(),before)
         finally:
             win.close()
 
-    def test_timeline_ctrl_wheel_zoom_keeps_time_under_pointer_fixed(self):
+    def test_ctrl_wheel_cannot_zoom_timeline_or_preview(self):
         win=MainWindow()
         try:
             win.show();self.app.processEvents()
             track=win.project.tracks[0]
             win.project.add_clip(Clip('synthetic_long.mp4',0,240,kind='video',track_id=track.id))
-            win.timeline.set_project(win.project,())
+            clip=win.project.clips[0]
+            win.refresh([clip.id])
             self.app.processEvents()
             view=win.timeline.view
             bar=view.horizontalScrollBar()
             self.assertGreater(bar.maximum(),4000,
                                'A timeline de 240 s precisa rolar além da cena inicial.')
             bar.setValue(900)
-            anchor_x=max(40,view.viewport().width()//3)
-            anchor_y=max(20,view.viewport().height()//2)
-            before=view.mapToScene(QPoint(anchor_x,anchor_y)).x()/view.pps
-            event=QWheelEvent(QPointF(anchor_x,anchor_y),QPointF(anchor_x,anchor_y),
-                QPoint(0,0),QPoint(0,120),Qt.MouseButton.NoButton,
-                Qt.KeyboardModifier.ControlModifier,Qt.ScrollPhase.ScrollUpdate,False)
-            view.wheelEvent(event)
-            self.app.processEvents()
-            after=view.mapToScene(QPoint(anchor_x,anchor_y)).x()/view.pps
-            self.assertAlmostEqual(after,before,delta=.08)
-            self.assertGreater(view.pps,21.)
+            before=(view.pps,view.verticalScrollBar().value(),clip.scale,len(win.history))
+            for target in (view.viewport(),win.preview_image):
+                old_x=bar.value()
+                point=target.rect().center()
+                event=QWheelEvent(QPointF(point),QPointF(target.mapToGlobal(point)),
+                    QPoint(),QPoint(0,120),Qt.MouseButton.NoButton,
+                    Qt.KeyboardModifier.ControlModifier,Qt.ScrollPhase.ScrollUpdate,False)
+                self.app.sendEvent(target,event)
+                if target is win.preview_image:
+                    self.assertEqual(bar.value(),old_x)
+                else:
+                    self.assertLess(bar.value(),old_x)
+            after=(view.pps,view.verticalScrollBar().value(),clip.scale,len(win.history))
+            self.assertEqual(after,before)
+            win.zoom_timeline(1.25)
+            self.assertGreater(view.pps,before[0])
         finally:
             win.close()
 
@@ -1360,7 +1880,7 @@ class ActionsUITests(unittest.TestCase):
         finally:
             win.close()
 
-    def test_only_timeline_scrollbars_keep_visible_extent(self):
+    def test_timeline_and_inspector_keep_accessible_scrollbars(self):
         win=MainWindow()
         try:
             win.show();self.app.processEvents()
@@ -1375,8 +1895,9 @@ class ActionsUITests(unittest.TestCase):
                 with self.subTest(area=area.objectName() or type(area).__name__):
                     self.assertEqual(area.horizontalScrollBarPolicy(),
                                      Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-                    self.assertEqual(area.verticalScrollBarPolicy(),
-                                     Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+                    expected=(Qt.ScrollBarPolicy.ScrollBarAsNeeded if area is win.props_scroll
+                              else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+                    self.assertEqual(area.verticalScrollBarPolicy(),expected)
         finally:
             win.close()
 
@@ -1507,6 +2028,12 @@ class ActionsUITests(unittest.TestCase):
                 profile=VoiceProfileManager().create(
                     'Voz UI',sample,'portuguese','referência autorizada',authorized=True)
                 panel=win.narration_panel.multivoice_panel
+                engine_id='qwen3-tts-purec-int8'
+                engine_index=panel.engine.findData(engine_id)
+                if engine_index<0:
+                    panel.engine.addItem('Pure C INT8 test',engine_id)
+                    engine_index=panel.engine.findData(engine_id)
+                panel.engine.setCurrentIndex(engine_index)
                 panel.refresh_profiles()
                 panel.assignments['V1'].setCurrentIndex(
                     panel.assignments['V1'].findData(profile['id']))
@@ -2282,10 +2809,12 @@ class ActionsUITests(unittest.TestCase):
                                      {'t':2.,'value':1.2,'easing':'smooth'}]}))
             win.refresh([clip.id])
             win.timeline.volume_keyframe_changed.emit(clip.id,.5,.8,.9)
+            self.app.processEvents()
             self.assertEqual(clip.keyframes['volume'][0],
                 {'t':.8,'value':.9,'easing':'linear'})
             self.assertEqual(clip.keyframes['volume'][1]['t'],2.)
             win.timeline.volume_keyframe_delete_requested.emit(clip.id,2.)
+            self.app.processEvents()
             self.assertEqual(len(win.project.clip(clip.id).keyframes['volume']),1)
             win.undo()
             restored=win.project.clip(clip.id)
@@ -2327,11 +2856,39 @@ class ActionsUITests(unittest.TestCase):
                 kind='audio',track_id=win.project.tracks[1].id,audio_fade_in=.25))
             win.refresh([clip.id])
             win.timeline.audio_fade_changed.emit(clip.id,'audio_fade_in',.8)
+            self.app.processEvents()
             self.assertAlmostEqual(win.project.clip(clip.id).audio_fade_in,.8)
             win.undo()
             self.assertAlmostEqual(win.project.clip(clip.id).audio_fade_in,.25)
         finally:
             win.close()
+
+    def test_preview_corner_resizes_video_and_caption_instead_of_only_dragging(self):
+        for kind in ('video','text'):
+            with self.subTest(kind=kind):
+                win=MainWindow()
+                try:
+                    clip=win.project.add_clip(Clip('',0,3,kind=kind,track_id=win.project.tracks[0].id,
+                                                  text='Legenda' if kind=='text' else '',scale=.6))
+                    win.refresh([clip.id])
+                    win.show()
+                    self.app.processEvents()
+                    view=win.preview_image
+                    center,scale,angle,w,h=view._selection_geometry()
+                    from PySide6.QtGui import QTransform
+                    edge=center+QTransform().rotate(angle).map(QPointF(.45*w*scale,.45*h*scale))
+                    target=center+(edge-center)*.45
+                    QTest.mousePress(view,Qt.MouseButton.LeftButton,pos=edge.toPoint())
+                    QTest.mouseMove(view,target.toPoint())
+                    QTest.mouseRelease(view,Qt.MouseButton.LeftButton,pos=target.toPoint())
+                    self.assertLess(clip.scale,.6)
+                    self.assertGreater(clip.scale,.35)
+                    self.assertLess(clip.pos_x,0)
+                    self.assertEqual(len(win.history),1)
+                    win.undo()
+                    self.assertAlmostEqual(win.project.clip(clip.id).scale,.6)
+                finally:
+                    win.close()
 
     def test_blade_split_of_group_with_locked_audio_is_atomic_and_creates_no_undo_step(self):
         win=MainWindow()
@@ -2391,11 +2948,13 @@ class ActionsUITests(unittest.TestCase):
             win.refresh([clip.id])
             before=len(win.history)
             win.timeline.keyframe_time_changed.emit(clip.id,'scale',.5,.8)
+            self.app.processEvents()
             points=win.project.clip(clip.id).keyframes['scale']
             self.assertAlmostEqual(points[0]['t'],.8)
             self.assertEqual(points[0]['easing'],'smooth')
             self.assertEqual(len(win.history),before+1)
             win.timeline.keyframe_time_changed.emit(clip.id,'scale',.8,1.5)
+            self.app.processEvents()
             self.assertEqual(win.project.clip(clip.id).keyframes['scale'][0]['t'],.8)
             self.assertEqual(len(win.history),before+1)
             win.undo()
@@ -2412,6 +2971,7 @@ class ActionsUITests(unittest.TestCase):
             win.refresh([clip.id])
             before=len(win.history)
             win.timeline.keyframe_delete_requested.emit(clip.id,'scale',.75)
+            self.app.processEvents()
             self.assertEqual(win.project.clip(clip.id).keyframes.get('scale',[]),[])
             self.assertEqual(len(win.history),before+1)
             win.undo()
@@ -2496,14 +3056,63 @@ class ActionsUITests(unittest.TestCase):
                     self.assertEqual(len(calls),1,'Foram iniciados autosaves simultâneos.')
                     self.assertNotEqual(calls[0][2],ui_thread)
                     release.set()
-                    self.assertTrue(QThreadPool.globalInstance().waitForDone(3000))
+                    self.assertTrue(win._recovery_pool.waitForDone(3000))
                     QApplication.processEvents()
                 self.assertEqual(win.project.path,str(original))
-                self.assertEqual(Project.load(str(original)+'.autosave').name,'snapshot')
+                self.assertEqual(Project.load(recovery_file(win.project.path,win._recovery_id)).name,'snapshot')
             finally:
                 release.set()
-                QThreadPool.globalInstance().waitForDone(3000)
+                win._recovery_pool.waitForDone(3000)
                 win.close()
+
+    def test_repeated_blade_clicks_checkpoint_unsaved_project_and_offer_recovery(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ,{'BEROFEL_RECOVERY_DIR':folder}):
+            win=MainWindow()
+            recovered=MainWindow()
+            try:
+                clip=win.project.add_clip(Clip('',0,21,track_id=win.project.tracks[0].id))
+                win.refresh([clip.id])
+                win.show()
+                self.app.processEvents()
+                view=win.timeline.view
+                from PySide6.QtCore import QPointF
+                view.blade_mode=True
+                for at in range(1,21):
+                    point=view.mapFromScene(QPointF(at*view.pps,55))
+                    QTest.mouseClick(view.viewport(),Qt.MouseButton.LeftButton,pos=point)
+                    self.app.processEvents()
+                    self.assertEqual(len(win.project.clips),at+1)
+                    self.assertEqual(len(win.selected_ids),1)
+                win._flush_project_recovery()
+                self.assertFalse(win.project.path)
+                self.assertEqual(len(recovery_entries()),1)
+                with patch.object(QMessageBox,'question',return_value=QMessageBox.StandardButton.Yes):
+                    recovered.offer_project_recovery()
+                self.assertFalse(recovered.project.path)
+                self.assertEqual(len(recovered.project.clips),21)
+                final=Path(folder)/'finished.berofel.json'
+                self.assertTrue(recovered._save_at(str(final)))
+                self.assertFalse(recovery_entries())
+                self.assertEqual(len(Project.load(str(final)).clips),21)
+            finally:
+                win.close()
+                recovered.close()
+
+    def test_edit_history_shares_only_unchanged_transcripts_between_snapshots(self):
+        win=MainWindow()
+        try:
+            win.project.transcripts=[{'text':'um'}]
+            win.snapshot()
+            win.snapshot()
+            self.assertIs(win.history[0].transcripts,win.history[1].transcripts)
+            self.assertIsNot(win.project.transcripts,win.history[0].transcripts)
+            win.undo()
+            win.project.transcripts[0]['text']='dois'
+            self.assertEqual(win.history[0].transcripts[0]['text'],'um')
+            win.redo()
+            self.assertEqual(win.project.transcripts[0]['text'],'um')
+        finally:
+            win.close()
 
     def test_missing_library_media_can_be_relinked_from_the_ui(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -2535,14 +3144,13 @@ class ActionsUITests(unittest.TestCase):
         win=MainWindow()
         track=win.project.tracks[0]
         def accept_with_values(dialog):
-            controls=dialog.findChildren(QDoubleSpinBox)
-            controls[0].setValue(.55)
-            controls[1].setValue(.8)
+            dialog.findChild(QDoubleSpinBox,'trackGainDb').setValue(-6.)
+            dialog.findChild(QDoubleSpinBox,'trackPan').setValue(.8)
             return QDialog.DialogCode.Accepted
         try:
             with patch('PySide6.QtWidgets.QDialog.exec',accept_with_values):
                 win.track_action(track.id,'mix')
-            self.assertAlmostEqual(track.volume,.55)
+            self.assertAlmostEqual(track.volume,10**(-6/20))
             self.assertAlmostEqual(track.pan,.8)
             self.assertEqual((win.history[-1].tracks[0].volume,
                               win.history[-1].tracks[0].pan),(1.,0.))

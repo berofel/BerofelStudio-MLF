@@ -4,7 +4,7 @@
 
 Branch isolada: `experiment/qwen3-turbo`. O backend Qwen oficial Python/float32 continua padrão e recuperável. A referência imutável `backup/qwen3-0.6b-stable` aponta para `4e4b820265ae1f38bf3d0ab7ee2b6f87febd1463`.
 
-Backup externo verificado: `C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_Backup_20261119-095515`. Inclui bundle Git da referência, manifestos e cópia local de configuração/perfis; os arquivos privados/modelos permanecem fora do Git. Restauração de código em outra pasta: `git clone "C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_Backup_20261119-095515\BerofelStudio-stable.bundle" <pasta-destino>` e então `git switch backup/qwen3-0.6b-stable`. O bundle contém `feat/qwen3-base-optimized` no commit `4e4b820265ae1f38bf3d0ab7ee2b6f87febd1463` e a tag de backup. A pasta externa completa deve ser preservada para recuperar também dados locais; os hashes SHA-256 dos artefatos foram conferidos contra `backup_manifest.json`.
+Backup externo verificado: `[caminho local omitido]`. Inclui bundle Git da referência, manifestos e cópia local de configuração/perfis; os arquivos privados/modelos permanecem fora do Git. Restauração de código em outra pasta: `git clone "[caminho local omitido]" <pasta-destino>` e então `git switch backup/qwen3-0.6b-stable`. O bundle contém `feat/qwen3-base-optimized` no commit `4e4b820265ae1f38bf3d0ab7ee2b6f87febd1463` e a tag de backup. A pasta externa completa deve ser preservada para recuperar também dados locais; os hashes SHA-256 dos artefatos foram conferidos contra `backup_manifest.json`.
 
 O runtime experimental fica em `%LOCALAPPDATA%\BFS\qwen3_tts\native_turbo`. Para instalá-lo de um build local, execute `scripts\install_qwen3_turbo_runtime.ps1` com os caminhos do build, modelo Q4 e tokenizer. O script valida arquivos e hashes, recusa substituir arquivos diferentes sem `-Replace` e cria cópia `.backup-*` antes da substituição.
 
@@ -41,7 +41,7 @@ Q4 foi ~13,5% mais rápido em RTF e usou ~12% menos RSS que Q8 nas medianas obse
 
 ### Sweep repetido de threads e perfis no editor
 
-Em 19/11/2026 foi executado um sweep Q4 controlado no Ryzen 7 5700G/16 GB: mesmo texto português, mesmo x-vector autorizado, mesmo modelo em servidor persistente, três gerações inéditas por configuração (sem cache de frase). WAVs e `results.json` estão fora do repositório em `C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_Benchmark_20261119\thread_sweep_q4_20261119`. Tempos são mediana (intervalo observado), RSS é pico amostrado:
+Em 19/11/2026 foi executado um sweep Q4 controlado no Ryzen 7 5700G/16 GB: mesmo texto português, mesmo x-vector autorizado, mesmo modelo em servidor persistente, três gerações inéditas por configuração (sem cache de frase). WAVs e `results.json` estão fora do repositório em `[caminho local omitido]`. Tempos são mediana (intervalo observado), RSS é pico amostrado:
 
 | Q4 threads | Carga do processo | Geração mediana (intervalo) | Duração mediana | RTF mediano (intervalo) | Pico RSS mediano | WER Whisper mediana (amostras) |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -74,7 +74,7 @@ No mesmo Windows/CPU, em execução offline e sem cache de frase, os três modos
 
 Tempo ponta a ponta medido foi 57,121 / 11,983 / 12,713 s, respectivamente. Pico agregado amostrado (processo chamador e filhos) nesta execução foi 5,203 GiB, dominado pela inferência oficial; não é pico separado por perfil. O Faster-Whisper leu 16 kHz após resampling local de 24 kHz; uma sentença e decoding estocástico são insuficientes para inferir qualidade geral. Além disso, o motor oficial usa prompt com referência/transcrição, enquanto o adaptador nativo testado usa x-vector sem ICL (a clonagem ICL nativa falhou nos limites de frames e não está habilitada); é o mesmo áudio-fonte autorizado, mas o condicionamento não é idêntico. Não interprete WER menor como maior semelhança de voz.
 
-WAVs pareados, privados, fora do Git: `Matched_qwen3-tts-local_20261119_120619_e4c0206e.wav`, `Matched_qwen3-tts-native-q4_20261119_120632_f127aa95.wav`, `Matched_qwen3-tts-native-q4-balanced_20261119_120645_b219cc66.wav` em `C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_Benchmark_20261119\matched_original_comparison_arquivos\narracoes`.
+WAVs pareados, privados, fora do Git: [amostra local omitida], [amostra local omitida], [amostra local omitida] em `[caminho local omitido]`.
 
 ### Tamanhos curto, médio e longo com stream PCM
 
@@ -89,7 +89,7 @@ Em 19/11/2026 executei `scripts/benchmark_qwen3_native_lengths.py --confirm-own-
 | Longo (738 caracteres) | Turbo Q4 / 6 threads | 58,044 s | 52,72 s | 1,101 | 21,15 s |
 | Longo (738 caracteres) | Equilibrado Q4 / 8 threads | 54,779 s | 47,76 s | 1,147 | 19,58 s |
 
-Carregamento do servidor em cada caso ficou entre 0,800 e 0,818 s; preparação do perfil foi 0 s reportados e o cache do embedding acertou em todos. Pico agregado amostrado nas seis gerações: 1,946 GiB; pico de CPU agregado normalizado pelos processadores lógicos: 51,7%. O primeiro chunk não é o início da frase inteira reproduzida: é o primeiro bloco PCM de aproximadamente 0,5 s que o stream incremental disponibiliza. O Turbo venceu em RTF neste conjunto, mas uma repetição não define um vencedor estável e as saídas têm durações distintas. JSON sem transcrições ou caminhos privados: `C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_Benchmark_20261119\native_lengths_results.json`; os WAVs de execução foram removidos com o diretório temporário. Não foi feita avaliação perceptiva ou ASR nesta rodada.
+Carregamento do servidor em cada caso ficou entre 0,800 e 0,818 s; preparação do perfil foi 0 s reportados e o cache do embedding acertou em todos. Pico agregado amostrado nas seis gerações: 1,946 GiB; pico de CPU agregado normalizado pelos processadores lógicos: 51,7%. O primeiro chunk não é o início da frase inteira reproduzida: é o primeiro bloco PCM de aproximadamente 0,5 s que o stream incremental disponibiliza. O Turbo venceu em RTF neste conjunto, mas uma repetição não define um vencedor estável e as saídas têm durações distintas. JSON sem transcrições ou caminhos privados: `[caminho local omitido]`; os WAVs de execução foram removidos com o diretório temporário. Não foi feita avaliação perceptiva ou ASR nesta rodada.
 
 ### Tamanho do chunk de preview
 
@@ -106,7 +106,7 @@ Para investigar o atraso inicial, medi o mesmo texto curto com chunks de 1, 2, 3
 | 3 | Equilibrado Q4 | 7,579 s | 1,353 | 2,739 s |
 | 6 | Equilibrado Q4 | 5,871 s | 1,147 | 2,731 s |
 
-São medianas de apenas duas gerações; a saída do modelo é estocástica e o carregamento frio aparece em uma das medições. Os JSONs de cada configuração ficam fora do Git em `C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_Benchmark_20261119\native_lengths_chunk_<frames>_results.json`. Para reproduzir: `scripts/benchmark_qwen3_native_lengths.py --confirm-own-or-authorized-voice --repeats 2 --lengths curta --chunk-frames <1|2|3|6>`.
+São medianas de apenas duas gerações; a saída do modelo é estocástica e o carregamento frio aparece em uma das medições. Os JSONs de cada configuração ficam fora do Git em `[caminho local omitido]`. Para reproduzir: `scripts/benchmark_qwen3_native_lengths.py --confirm-own-or-authorized-voice --repeats 2 --lengths curta --chunk-frames <1|2|3|6>`.
 
 ### Sampling rápido por solicitação
 
@@ -169,7 +169,7 @@ Para confirmar o perfil de threads com os tempos internos, repeti o CLI em 2, 4,
 | 6 (n=2) | 1,149 | 1,019 | 3,464 / 10,914 s | 2,096 / 6,602 s | 1,966 / 2,673 GiB |
 | 8 (n=2) | 1,135 | 1,031 | 3,912 / 11,325 s | 2,392 / 6,886 s | 2,004 / 2,698 GiB |
 
-6 threads permanece a recomendação Turbo: menor RTF mediano no texto médio e melhor mediana observada do decoder nos dois comprimentos. No curto, 8 threads ficou próximo e ligeiramente abaixo no RTF de parede, mas o estágio interno total foi mais longo; as durações geradas e o startup variam. O decoder continua consumindo aproximadamente 62–65% do total interno em todos os perfis. 2 threads perde vazão, e 4 threads ficou mais lento que 6/8 neste ensaio. São poucas repetições estocásticas; isso confirma uma configuração prática, não uma lei para toda máquina/carga. Todos os WAVs deste sweep foram PCM16 mono 24 kHz, RMS acima de 0,028, sem amostras clipadas. Os resultados, áudio e logs ficam fora do Git em subpastas `native_stages_*` de `C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_Benchmark_20261119`; nenhum áudio de referência ou gerado foi adicionado ao repositório.
+6 threads permanece a recomendação Turbo: menor RTF mediano no texto médio e melhor mediana observada do decoder nos dois comprimentos. No curto, 8 threads ficou próximo e ligeiramente abaixo no RTF de parede, mas o estágio interno total foi mais longo; as durações geradas e o startup variam. O decoder continua consumindo aproximadamente 62–65% do total interno em todos os perfis. 2 threads perde vazão, e 4 threads ficou mais lento que 6/8 neste ensaio. São poucas repetições estocásticas; isso confirma uma configuração prática, não uma lei para toda máquina/carga. Todos os WAVs deste sweep foram PCM16 mono 24 kHz, RMS acima de 0,028, sem amostras clipadas. Os resultados, áudio e logs ficam fora do Git em subpastas `native_stages_*` de `[caminho local omitido]`; nenhum áudio de referência ou gerado foi adicionado ao repositório.
 
 #### Primeiro chunk por threads no serviço persistente
 
@@ -329,7 +329,7 @@ editor. Os dois arquivos GGUF Q4 locais (`qwen3-tts-0.6b-q4_0.gguf` e
 portanto não constituem duas quantizações para A/B.
 
 Os comandos de benchmark e binários experimentais ficam apenas na pasta externa
-`C:\\Users\\Berofel\\Desktop\\BerofelStudio_QwenTurbo_Benchmark_20261119\\portable_build`.
+`[caminho local omitido]`.
 As únicas alterações na árvore Git desta rodada são os registros técnicos; o
 backend Original e o Turbo integrado continuam executáveis e intocados.
 
@@ -337,7 +337,7 @@ backend Original e o Turbo integrado continuam executáveis e intocados.
 - Validação real adicional pelo controle **Gerar** na interface, em sessão offline (`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`), com perfil autorizado configurado: Turbo Q4 enviou 10 chunks/453.120 bytes e Equilibrado Q4 enviou 10 chunks/460.800 bytes ao callback de prévia. Em ambos, o WAV produzido não estava silencioso, o player reproduziu/pausou e buscou posição (volume silenciado no teste automatizado), o bloco foi inserido na timeline, WAV e MP4 foram exportados com áudio e o projeto foi salvo/reaberto. A checagem do fluxo confirma ainda que o embedding vocal preparado foi reutilizado. O tempo total do smoke test Qt foi 7,2 s (Turbo) e 7,4 s (Equilibrado), incluindo montagem/exportação; não é latência de síntese. Script reproduzível: `scripts/validar_fluxo_qwen3_editor.py --configured-fast-profile --native-engine qwen3-tts-native-q4` ou `qwen3-tts-native-q4-balanced` com `--confirm-own-or-authorized-voice`. A saída física foi silenciada; a escuta subjetiva A/B ainda precisa do usuário.
 - Repetição do fluxo de UI depois de tornar o tamanho do chunk configurável, mantendo o padrão 6: offline, Turbo enviou 12 chunks/552.960 bytes (8,3 s no smoke completo) e Equilibrado 10 chunks/430.080 bytes (7,0 s). Ambos voltaram a passar WAV, player/busca, timeline, exportações e reabertura do projeto.
 - Benchmark nativo curto/médio/longo offline e com callback PCM, 6 inferências inéditas: `scripts/benchmark_qwen3_native_lengths.py`. O resultado acima é uma rodada exploratória, não uma mediana.
-- Fluxo Qt real em modo offscreen e ambiente offline (`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`): ação Gerar no painel → WAV não silencioso → media source/player em reprodução → clipe inserido na timeline → export WAV e MP4 com streams de áudio/vídeo. WAV: 2.880.102 bytes; MP4: 122.415 bytes; 10 s. Artefatos privados de teste ficaram fora do repositório em `C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_Benchmark_20261119`.
+- Fluxo Qt real em modo offscreen e ambiente offline (`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`): ação Gerar no painel → WAV não silencioso → media source/player em reprodução → clipe inserido na timeline → export WAV e MP4 com streams de áudio/vídeo. WAV: 2.880.102 bytes; MP4: 122.415 bytes; 10 s. Artefatos privados de teste ficaram fora do repositório em `[caminho local omitido]`.
 - O playback foi iniciado pelo player Qt; o teste foi offscreen e não prova que o som foi ouvido nos alto-falantes.
 - Streaming real pelo callback nativo: primeiro chunk PCM em 3,053 s após modelo/perfil prontos; 16 chunks, 698.880 bytes PCM, WAV final 7,28 s. O tempo não inclui eventual preparo inicial de perfil/modelo; retorno da chamada inclui métricas separadas para esses tempos.
 - Segunda medição do serviço após a correção de ordenação: geração 8,218 s para 7,12 s de áudio; primeiro chunk 3,062 s depois de modelo/perfil prontos e 3,849 s desde o início da solicitação, incluindo 0,787 s de carga. 15 chunks totalizaram 683.520 bytes, exatamente `frames × 4` do WAV float32 intermediário; a interface recebe PCM16, metade desse tamanho.
@@ -432,7 +432,7 @@ padrão equilibrado é mais sustentado pelos dados atuais; a opção de 8 thread
 continua útil para benchmark por projeto, sem garantia de aceleração.
 
 O JSON bruto com as três medições por configuração foi guardado fora do Git em
-`C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_Benchmark_20261119\purec_cpu_threads_20261119.json`.
+`[caminho local omitido]`.
 Reproduza com `python scripts/benchmark_qwen3_purec_cpu.py --exe <qwen_tts.exe>
 --model <Qwen3-Base-local> --voice <x-vector-autorizado.bin> --threads 2 4 6 8
 --repeats 3 --output <relatorio.json>`. A execução requer `psutil` e `numpy`
@@ -468,7 +468,7 @@ INT8 4.156, mixed 3.396 numa escala de 32.767). O teste é curto, o ASR erra e
 não mede semelhança da voz, naturalidade ou qualidade subjetiva. Ouvir as
 amostras é necessário antes de aprovar a configuração Turbo. Os arquivos são
 `samples_6threads\float_j6.wav`, `int8_j6.wav`, `mixed-cpu_j6.wav`, em
-`C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_Benchmark_20261119`.
+`[caminho local omitido]`.
 
 Comando para repetir os modos e salvar amostras fora do repositório:
 `python scripts/benchmark_qwen3_purec_cpu.py --exe <qwen_tts.exe> --model
@@ -655,7 +655,7 @@ mais lento que mixed, mas teve WER inferior nesta frase. O conjunto é pequeno,
 contém termos raros (nome do produto/modelo) e não mede naturalidade, timbre ou
 fidelidade de voz; não há avaliação auditiva cega. Todos os WAVs eram mono
 PCM16/24 kHz, RMS acima de 0,02 e sem clipping detectado. Amostras e JSONs
-locais, fora do Git: `C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_Benchmark_20261119\ab_same_text_cpu_delta`.
+locais, fora do Git: `[caminho local omitido]`.
 
 Conclusão limitada a este Ryzen 7 5700G: **Pure C mixed é a opção de menor
 latência comprovada**, com primeiro PCM próximo de 0,6 s e RTF ~0,76. **INT8 é
@@ -892,7 +892,7 @@ repetições, mas não mede naturalidade, semelhança da voz nem qualidade perce
 São três gerações estocásticas de um roteiro por classe e um único perfil; as
 variações do roteiro e sotaques não foram exploradas. A avaliação auditiva do
 usuário continua necessária. Os resultados brutos e WAVs comparáveis estão
-somente em `C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_Benchmark_20261119\multi_length_6threads_20261119`;
+somente em `[caminho local omitido]`;
 `results.json` contém tempos e recursos, e `asr_wer_results.json` traz os WERs
 e transcrições ASR. Nada disso foi adicionado ao Git.
 
@@ -908,7 +908,7 @@ int8 local e o procedimento de reamostragem 24→16 kHz descrito acima.
 Repeti o mesmo benchmark offline, com os mesmos três roteiros e perfil vocal,
 três gerações inéditas por tamanho e cache de frases isolado. Os WAVs e JSON
 continuam fora do Git em
-`C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_Benchmark_20261119\multi_length_8threads_20261119`.
+`[caminho local omitido]`.
 O WER foi calculado depois, com Faster-Whisper Base/int8 em CPU e reamostragem
 24→16 kHz. Valores são medianas de três amostras; CPU é pico amostrado como
 percentual da máquina. A comparação do WER usa o mesmo áudio, modelo de ASR e
@@ -961,7 +961,7 @@ medianos entre as três classes. Os testes foram offline, no mesmo Ryzen 7
 5700G/16 GB, com a mesma referência autorizada e Faster-Whisper Base/int8 para
 WER. Os 108 WAVs, JSONs detalhados e relatórios ASR ficam fora do Git nas
 pastas `multi_length_{2,4,6,8}threads_20261119` dentro de
-`C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_Benchmark_20261119`.
+`[caminho local omitido]`.
 
 | Backend / threads | Geração mediana (s) S/M/L | RTF S/M/L | Primeiro áudio (s) S/M/L | Pico CPU | Pico RSS mediano | WER mediano S/M/L |
 |---|---|---|---|---:|---:|---|
@@ -1036,7 +1036,7 @@ teste no perfil real do usuário. A classe de integração foi repetida após a
 correção e ambos os testes passaram.
 
 Artefatos de áudio para comparação auditiva local permanecem fora do Git em
-`C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_Benchmark_20261119\ui_responsiveness_prepared_6_8_20261119`.
+`[caminho local omitido]`.
 
 #### Instrumentação de etapas no serviço Pure C (19/11/2026)
 
@@ -1076,7 +1076,7 @@ custo entre Talker, Code Predictor e decoder acústico. Essa subdivisão exigiri
 instrumentação no runtime nativo e uma nova compilação licenciada; não foi
 inventada a partir de tempos observáveis no cliente. O relatório JSON detalhado
 e WAVs desta rodada estão fora do Git em
-`C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_Instrumented_20261119`.
+`[caminho local omitido]`.
 A avaliação auditiva comparativa ainda está pendente e os números de uma rodada
 curta não substituem as varreduras multi-comprimento já documentadas.
 
@@ -1114,7 +1114,7 @@ x-vector local autorizado, seeds pareados por repetição, 6 threads, 3 repetiç
 textos curtos/médios, WAV validado e captura de log, RAM e CPU. O modelo é
 carregado em processo novo a cada amostra; o custo de carregar fica separado do
 tempo interno de geração. A rodada offline produziu 12 WAVs em
-`C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_PureCStages_20261119`.
+`[caminho local omitido]`.
 
 Medianas registradas pelo CLI (não somar os tempos do decoder como etapas
 seriais: ele sobrepõe a geração e só a drenagem final se soma à espera):
@@ -1184,7 +1184,7 @@ No texto médio os modos empataram neste proxy. No texto curto, a variância foi
 alta e o número de palavras é pequeno; não há base para eleger a qualidade de
 um modo. WER mede apenas erros de transcrição e não avalia naturalidade, timbre,
 prosódia ou ruído. O resultado detalhado/transcrições estão em
-`C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_PureCStages_20261119\asr_wer_results.json`,
+`[caminho local omitido]`,
 fora do Git e sem gravações de referência. A escuta humana continua necessária.
 
 #### Gate para quantização sub-4 do Code Predictor
@@ -1231,8 +1231,8 @@ mas ficou 0,1 s mais lento no médio; TTFA foi marginalmente menor e CPU/RSS
 não mostraram ganho prático para edição. Valores 0, 16384 e 65536 foram mais
 lentos no curto. Recomendação: conservar o default do runtime (4096 neste x86)
 e não expor outro controle no editor. WAVs, logs e JSONs por repetição ficam
-fora do Git em `C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_PoolSpin_20261119`
-e `C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_PoolSpinMedium_20261119`.
+fora do Git em `[caminho local omitido]`
+e `[caminho local omitido]`.
 
 #### A/B de `OPENBLAS_NUM_THREADS` no serviço HTTP do editor (19/11/2026)
 
@@ -1262,7 +1262,7 @@ política do editor em uma thread para evitar risco de uma equipe BLAS sem limit
 sobrepor-se ao pool CPU. O resultado não justifica mudar o backend produtivo.
 
 Amostras HTTP e relatório estão fora do Git em
-`C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_ServerOpenBLAS_20261119\results.json`.
+`[caminho local omitido]`.
 A fonte upstream documenta a política de ownership e a condição de ausência da
 variável para builds com controle efetivo em
 [feature-flags.md v0.23.0](https://github.com/gabriele-mastrapasqua/qwen3-tts/blob/e391ec5467b0218eeb175f4888ad65b259d1e7c7/docs/feature-flags.md#L248).
@@ -1288,7 +1288,7 @@ que o runtime Pure C estava disponível. Essa preferência é local e pode mudar
 quando o usuário troca o backend.
 
 Os WAVs e o relatório da rodada longa permanecem fora do Git em
-`C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_OneMinute_20261119_210207`.
+`[caminho local omitido]`.
 
 Repeti os dois testes `PureCEditorIntegrationTests` na branch experimental com
 `BEROFEL_RUN_PUREC_GUI_INTEGRATION=1`, `QT_QPA_PLATFORM=offscreen` e os modos
@@ -1329,7 +1329,7 @@ quantização.
 O primeiro par mostrou uma degradação causada pelo texto de referência e não é
 uma comparação justa da qualidade do backend Original. As amostras e JSON estão
 fora do Git em
-`C:\Users\Berofel\Desktop\BerofelStudio_QwenTurbo_ABListen_20261119`.
+`[caminho local omitido]`.
 
 Como proxy adicional, transcrevi os dois WAVs offline com Faster Whisper
 Base/int8 em CPU. O leitor de caminho falhou por incompatibilidade entre

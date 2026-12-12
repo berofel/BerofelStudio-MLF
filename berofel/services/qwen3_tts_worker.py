@@ -14,8 +14,12 @@ from scipy.io import wavfile
 
 from .audio_reference import prepare_audio_prompt
 from .qwen3_audio_compat import install_librosa_compat
+from .narration_service import qwen_output_token_budget
+from .qwen_hybrid_icl import (MODE as HYBRID_ICL_MODE, SCHEMA_VERSION as HYBRID_ICL_SCHEMA,
+    compose_hybrid_prompt, hybrid_prompt_key, sha256_file)
+from .voice_intelligence.sampling import get_sampling_profile, NATURAL
 
-PROMPT_SCHEMA=5  # caches include safe edge-only trimming with internal pauses
+PROMPT_SCHEMA=5  # Preserve the current standard prompt-cache schema.
 _MAX_PROMPTS=64
 
 
@@ -54,6 +58,17 @@ def _reference_identity(request: dict) -> str:
 
 
 def _prompt_key(request: dict) -> str:
+    if request.get('hybrid_icl_enabled'):
+        return hybrid_prompt_key(
+            model_fingerprint=request.get('model_fingerprint',''),
+            runtime_revision=str(request.get('runtime_revision','unknown')),
+            identity_sha256=_reference_identity(request),
+            guide_sha256=sha256_file(request['guide_reference']),
+            guide_text=request.get('guide_text',''),
+            identity_window=(float(request.get('reference_window_start') or 0.0),
+                             float(request.get('reference_window_duration') or 0.0)),
+            guide_window=(float(request['guide_window_start']),
+                          float(request['guide_window_duration'])))
     identity={
         'schema':PROMPT_SCHEMA,
         'model':str(request.get('model_fingerprint','')),
@@ -93,7 +108,8 @@ def _load_cached_prompt(model,request: dict,key: str):
                 ref_code=code,ref_spk_embedding=embedding,
                 x_vector_only_mode=bool(metadata['x_vector_only_mode']),
                 icl_mode=bool(metadata['icl_mode']),
-                ref_text=str(request.get('reference_text','')).strip() or None)]
+                ref_text=str(metadata.get('ref_text') or
+                             request.get('reference_text','')).strip() or None)]
     except (OSError,ValueError,KeyError,TypeError,ImportError):
         return None
 
@@ -110,7 +126,8 @@ def _save_cached_prompt(items,request: dict,key: str):
         metadata=json.dumps({'schema':PROMPT_SCHEMA,'key':key,
             'model':str(request.get('model_fingerprint','')),
             'x_vector_only_mode':bool(item.x_vector_only_mode),
-            'icl_mode':bool(item.icl_mode)},separators=(',',':'))
+            'icl_mode':bool(item.icl_mode),
+            'ref_text':str(getattr(item,'ref_text',None) or '')},separators=(',',':'))
         path.parent.mkdir(parents=True,exist_ok=True)
         pending=path.with_name(path.name+'.part')
         with pending.open('wb') as stream:
@@ -125,6 +142,8 @@ def _save_cached_prompt(items,request: dict,key: str):
 
 def _voice_prompt(model,request: dict,memory_cache: dict):
     started=time.perf_counter()
+    if request.get('hybrid_icl_enabled'):
+        return _hybrid_voice_prompt(model, request, memory_cache, started)
     reference_text=str(request.get('reference_text','')).strip()
     if reference_text:
         from .audio_reference import validate_reference_transcript
@@ -157,7 +176,77 @@ def _voice_prompt(model,request: dict,memory_cache: dict):
     return prompt,False,time.perf_counter()-started
 
 
-def _verify_clone_conditioning(prompt,reference_text: str) -> dict:
+def _hybrid_voice_prompt(model, request: dict, memory_cache: dict, started: float):
+    """Compose identity x-vector and guide ICL codes using the installed API.
+
+    This cross-recording composition is experimental and is not guaranteed by
+    upstream Qwen. It fails closed if the installed prompt contract differs.
+    """
+    from dataclasses import fields, is_dataclass
+    import inspect
+    from importlib.metadata import PackageNotFoundError, version
+    from qwen_tts import VoiceClonePromptItem
+    try:
+        installed_revision=version('qwen-tts')
+    except PackageNotFoundError as exc:
+        raise RuntimeError('Não foi possível identificar a versão instalada de qwen-tts para o ICL híbrido.') from exc
+    requested_revision=str(request.get('runtime_revision',''))
+    if requested_revision and requested_revision!=installed_revision:
+        raise RuntimeError('A versão instalada de qwen-tts mudou desde a preparação do pedido; recarregue o editor e tente novamente.')
+    required={'ref_code','ref_spk_embedding','x_vector_only_mode','icl_mode','ref_text'}
+    if (not is_dataclass(VoiceClonePromptItem) or
+            not required.issubset({field.name for field in fields(VoiceClonePromptItem)}) or
+            'voice_clone_prompt' not in inspect.signature(model.generate_voice_clone).parameters):
+        raise RuntimeError('A versão local de qwen_tts não oferece o contrato seguro necessário ao ICL híbrido.')
+    from .audio_reference import validate_reference_transcript
+    guide_text=str(request.get('guide_text','')).strip()
+    guide_duration=float(request.get('guide_window_duration') or 0.0)
+    validate_reference_transcript(guide_text,guide_duration)
+    key=_prompt_key(request)
+    prompt=memory_cache.get(key)
+    if prompt is not None:return prompt,True,time.perf_counter()-started
+    prompt=_load_cached_prompt(model,request,key)
+    if prompt is not None:
+        memory_cache[key]=prompt
+        return prompt,True,time.perf_counter()-started
+
+    identity_file=Path(request['output']).with_name('qwen_identity_prompt.wav')
+    guide_file=Path(request['output']).with_name('qwen_guide_prompt.wav')
+    prepared=[]
+    try:
+        identity_audio,identity_prepared=prepare_audio_prompt(
+            request['reference'],identity_file,
+            start_seconds=request.get('reference_window_start'),
+            duration_seconds=request.get('reference_window_duration'),
+            trim_outer_silence=True)
+        if identity_prepared is not None:prepared.append(identity_prepared)
+        identity_prompt=model.create_voice_clone_prompt(ref_audio=identity_audio,
+            ref_text=None,x_vector_only_mode=True)
+
+        guide_audio,guide_prepared=prepare_audio_prompt(
+            request['guide_reference'],guide_file,
+            start_seconds=request.get('guide_window_start'),
+            duration_seconds=guide_duration,trim_outer_silence=True)
+        if guide_prepared is not None:prepared.append(guide_prepared)
+        guide_prompt=model.create_voice_clone_prompt(ref_audio=guide_audio,
+            ref_text=guide_text,x_vector_only_mode=False)
+        prompt=compose_hybrid_prompt(identity_prompt,guide_prompt,
+            prompt_item_type=VoiceClonePromptItem,expected_guide_text=guide_text)
+    finally:
+        for path in prepared:
+            try:path.unlink(missing_ok=True)
+            except OSError:pass
+        identity_file.unlink(missing_ok=True)
+        guide_file.unlink(missing_ok=True)
+    memory_cache[key]=prompt
+    _save_cached_prompt(prompt,request,key)
+    while len(memory_cache)>_MAX_PROMPTS:
+        memory_cache.pop(next(iter(memory_cache)))
+    return prompt,False,time.perf_counter()-started
+
+
+def _verify_clone_conditioning(prompt,reference_text: str, *, hybrid=False,
+                               guide_text='') -> dict:
     """Fail closed unless the selected reference really reached Qwen Base."""
     if not isinstance(prompt,(list,tuple)) or len(prompt)!=1:
         raise RuntimeError('Qwen3 não preparou exatamente um perfil vocal para esta referência.')
@@ -173,6 +262,23 @@ def _verify_clone_conditioning(prompt,reference_text: str) -> dict:
         raise RuntimeError('Não foi possível validar o vetor vocal extraído da referência.') from exc
     if not embedding.size or not np.isfinite(embedding).all() or not np.any(embedding):
         raise RuntimeError('O vetor vocal da referência está vazio ou inválido; não será usada voz substituta.')
+    if hybrid:
+        expected=str(guide_text or '').strip()
+        codes=getattr(item,'ref_code',None)
+        try:
+            if codes is not None and hasattr(codes,'detach'):codes=codes.detach().cpu().numpy()
+            code_array=np.asarray(codes) if codes is not None else np.empty((0,))
+            code_count=int(code_array.size)
+        except Exception as exc:
+            raise RuntimeError('Não foi possível validar os códigos ICL da guia.') from exc
+        if (not expected or str(getattr(item,'ref_text','') or '').strip()!=expected or
+                code_count<=0 or bool(getattr(item,'x_vector_only_mode',True)) or
+                not np.isfinite(code_array).all() or not np.any(code_array) or
+                not bool(getattr(item,'icl_mode',False))):
+            raise RuntimeError('O prompt híbrido não preservou os códigos/texto da guia e o x-vector selecionado. Geração cancelada.')
+        return {'mode':HYBRID_ICL_MODE,'icl_mode':True,'x_vector_only_mode':False,
+                'reference_audio_code_count':code_count,
+                'speaker_embedding_dimensions':list(embedding.shape)}
     expected_text=str(reference_text or '').strip()
     if expected_text:
         codes=getattr(item,'ref_code',None)
@@ -212,11 +318,23 @@ def _synthesize(model,request: dict,memory_cache: dict) -> dict:
     text=str(request['text']).strip()
     if not text:raise ValueError('Digite um texto para narrar.')
     prompt,prompt_cache_hit,profile_prepare_seconds=_voice_prompt(model,request,memory_cache)
-    conditioning=_verify_clone_conditioning(prompt,str(request.get('reference_text','')))
-    max_tokens=min(2048,max(96,int(len(text)*1.5+48)))
+    hybrid=bool(request.get('hybrid_icl_enabled'))
+    conditioning=_verify_clone_conditioning(prompt,str(request.get('reference_text','')),
+        hybrid=hybrid,guide_text=str(request.get('guide_text','')))
+    # The official API accepts a caller-supplied output budget. The former
+    # 2048-token clamp truncated otherwise valid long Portuguese scripts.
+    # Long requests are split at sentence/word boundaries by narration_service;
+    # this ceiling is therefore a per-request safety guard, not a UI char cap.
+    max_tokens=qwen_output_token_budget(text)
     generation_started=time.perf_counter()
+    sampling=get_sampling_profile(request.get('sampling_profile','steady'))
+    generation_kwargs={'max_new_tokens':max_tokens}
+    if sampling.identifier==NATURAL.identifier:
+        generation_kwargs.update(temperature=sampling.python_temperature,
+            top_k=sampling.top_k,top_p=sampling.top_p,
+            repetition_penalty=sampling.repetition_penalty)
     wavs,rate=model.generate_voice_clone(text=text,language=request['language'],
-        voice_clone_prompt=prompt,max_new_tokens=max_tokens)
+        voice_clone_prompt=prompt,**generation_kwargs)
     generation_seconds=time.perf_counter()-generation_started
     if not wavs or len(wavs[0])==0:
         raise RuntimeError('Qwen3-TTS retornou áudio vazio.')
@@ -232,19 +350,29 @@ def _synthesize(model,request: dict,memory_cache: dict) -> dict:
     window_duration=request.get('reference_window_duration')
     reference_window=({'start':float(window_start),'duration':float(window_duration)}
         if window_start is not None and window_duration is not None else None)
-    return {'duration':len(pcm)/int(rate),'sample_rate':int(rate),
+    result={'duration':len(pcm)/int(rate),'sample_rate':int(rate),
             'bytes':output.stat().st_size,'prompt_cache_hit':prompt_cache_hit,
             'profile_prepare_seconds':profile_prepare_seconds,
             'generation_seconds':generation_seconds,'max_new_tokens':max_tokens,
             'reference_window':reference_window,
             'conditioning_mode':conditioning['mode'],
             'conditioning_verified':True,
+            'sampling_profile':sampling.identifier,
             'icl_mode':conditioning['icl_mode'],
             'x_vector_only_mode':conditioning['x_vector_only_mode'],
             'reference_audio_code_count':conditioning['reference_audio_code_count'],
             'speaker_embedding_dimensions':conditioning['speaker_embedding_dimensions'],
             'reference_sha256_prefix':_reference_identity(request)[:12],
             'reference_text_word_count':len(str(request.get('reference_text','')).split())}
+    if hybrid:
+        result.update({'hybrid_icl_schema':HYBRID_ICL_SCHEMA,
+            'hybrid_identity_sha256_prefix':_reference_identity(request)[:12],
+            'hybrid_guide_sha256_prefix':sha256_file(request['guide_reference'])[:12],
+            'hybrid_guide_text_sha256':hashlib.sha256(
+                str(request.get('guide_text','')).strip().encode('utf-8')).hexdigest(),
+            'hybrid_guide_window':{'start':float(request['guide_window_start']),
+                'duration':float(request['guide_window_duration'])}})
+    return result
 
 
 def run(request_path: str,result_path: str):

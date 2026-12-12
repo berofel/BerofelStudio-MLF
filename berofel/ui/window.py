@@ -1,14 +1,17 @@
 """Janela principal do BerofelStudio."""
 from __future__ import annotations
 import copy
+import math
 import os
 import tempfile
 import threading
+from time import perf_counter
+from uuid import uuid4
 from dataclasses import replace as dataclass_replace
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl, QThreadPool, QTimer, QSize, Signal, QSettings
-from PySide6.QtGui import QAction, QKeySequence, QPixmap, QPainter, QPainterPath, QColor, QFontDatabase, QFont
+from PySide6.QtCore import Qt, QUrl, QThreadPool, QTimer, QSize, Signal, QSettings, QSignalBlocker, QPointF, QRectF
+from PySide6.QtGui import QAction, QKeySequence, QPixmap, QPainter, QPainterPath, QColor, QFontDatabase, QFont, QTransform
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
@@ -17,11 +20,9 @@ from PySide6.QtWidgets import (
     QCheckBox, QDialog, QDialogButtonBox, QProgressBar,
     QToolButton, QFrame, QStackedWidget, QLineEdit,
     QTextEdit, QPlainTextEdit, QSizePolicy, QInputDialog, QApplication, QTabWidget,
-    QAbstractScrollArea
+    QAbstractScrollArea, QColorDialog, QComboBox, QDoubleSpinBox, QSlider, QSpinBox
 )
-from .wheel_controls import (WheelGuardComboBox as QComboBox,
-    WheelGuardDoubleSpinBox as QDoubleSpinBox, WheelGuardSpinBox as QSpinBox,
-    WheelGuardSlider as QSlider)
+from .wheel_controls import install_wheel_policy
 from berofel import __version__
 from berofel.core.project import Project, Clip, new_id
 from berofel.core.motion import ANIMATABLE, value_at, put_keyframe, delete_keyframe
@@ -33,6 +34,10 @@ from berofel.services.ai_pipeline import (AIOptions, run_analysis, default_llama
     default_qwen_model, transcript_model_identity)
 from berofel.services.batch_editing import (plan_actions, run_edit_queue,
     apply_reviewed_cuts, apply_reviewed_speedups)
+from berofel.services.silence_policy import SilenceSettings, apply_policy_to_finding
+from berofel.services.context_review import (frame_checked_context_choices,
+                                              project_edit_fingerprint, validate_bce_choices,
+                                              validated_review_subset)
 from berofel.services.automatic_cleanup import EditOptions, analyze_automatic_cleanup
 from berofel.services.subtitles import merge_reports, export_srt, timeline_words
 from berofel.services.action_scope import (ScopeSpec, resolve_scope, scope_summary,
@@ -44,12 +49,15 @@ from berofel.services.transcript_coverage import (record_coverage,has_coverage,w
 from berofel.services.clipper import analyze_clips as analyze_clip_candidates
 from berofel.ui.actions_panel import ActionsPanel, format_timecode
 from berofel.ui.clipper_dialog import ClipperDialog
-from berofel.services.export_multitrack import export_project, render_frame
+from berofel.services.export_multitrack import export_project, render_frame, render_source_frame
 from berofel.services.preview_pipeline import prepare_commands
 from berofel.ui.live_preview import LivePreview
 from berofel.services.tasks import Task
-from berofel.services.caption_styles import CAPTION_PRESETS, preset_properties
-from berofel.ui.timeline import TimelineWidget
+from berofel.services.caption_styles import CAPTION_PRESETS, apply_style
+from berofel.ui.timeline import TimelineWidget, TIMELINE_MAX_ZOOM
+from berofel.ui.director_panel import DirectorPanel, review_occurrence, review_occurrences
+from berofel.core.editing import TRANSITION_STYLES
+from berofel.core.transition_placement import place_transition
 from berofel.ui.process_panel import ProcessPanel, make_processing_error_dialog
 from berofel.ui.narration_panel import NarrationPanel
 from berofel.ui.caption_panel import CaptionPanel
@@ -59,7 +67,7 @@ from berofel.ui.preview_transport import PreviewTransport
 from berofel.services.narration_service import NarrationRequest, generate_narration, validate_request
 from berofel.services.multivoice_narration import generate_script_audio
 from berofel.services.project_recovery import (newer_autosave_project, load_project,
-    write_autosave_snapshot)
+    delete_recovery, load_recovery, recovery_entries, recovery_file, write_autosave_snapshot)
 
 MEDIA_FILTER=('Midias (*.mp4 *.mov *.mkv *.avi *.webm *.mp3 *.wav *.m4a '
               '*.flac *.ogg *.png *.jpg *.jpeg *.bmp *.webp);;Todos os arquivos (*)')
@@ -112,8 +120,12 @@ class InspectorGroup(QWidget):
 class PreviewImage(QWidget):
     """Nao deforma a previa e oferece arraste direto da camada selecionada."""
     transformed = Signal(int,int)
-    scale_requested = Signal(float)
+    resized = Signal(float,int,int)
     import_requested = Signal()
+    color_sampled = Signal(str)
+    region_selected = Signal(object)
+    region_cancelled = Signal()
+    caption_background_requested = Signal()
     def __init__(self,parent=None):
         super().__init__(parent)
         self.pixmap=None
@@ -124,7 +136,12 @@ class PreviewImage(QWidget):
         self.canvas=(1280,720)
         self._drag_origin=None
         self._drag_delta=(0.0,0.0)
+        self._resize_drag=None
         self.preview_text=None
+        self.caption_background=None
+        self.color_sample_mode=False
+        self.region_mode=False
+        self._region_origin=None
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAccessibleName('Importar vídeo')
@@ -143,7 +160,15 @@ class PreviewImage(QWidget):
             self.update()
 
     def set_selection(self,clip,width,height,at=0.0):
-        if clip is not self.selection:self.preview_text=None
+        if clip is not self.selection and self.region_mode:
+            self.region_mode=False
+            self._region_origin=None
+            self.unsetCursor()
+        if clip is not self.selection or abs(at-self.selection_time)>1e-7:
+            self.preview_text=None
+            self.caption_background=None
+            self._drag_origin=self._resize_drag=None
+            self._drag_delta=(0.,0.)
         self.selection=clip
         self.selection_time=at
         self.canvas=(max(1,width),max(1,height))
@@ -151,6 +176,8 @@ class PreviewImage(QWidget):
 
     def set_preview_text(self,text):
         self.preview_text=str(text)
+        if self.caption_background is None:
+            self.caption_background_requested.emit()
         self.update()
 
     def _image_geometry(self):
@@ -163,21 +190,99 @@ class PreviewImage(QWidget):
             w,h=self.canvas[0]*ratio,self.canvas[1]*ratio
         return ((self.width()-w)/2,(self.height()-h)/2,w,h)
 
+    def _selection_geometry(self):
+        x,y,w,h=self._image_geometry()
+        c,t=self.selection,self.selection_time
+        scale=max(.05,float(value_at(c,'scale',t)))
+        center=QPointF(x+w/2+value_at(c,'pos_x',t)*w/self.canvas[0],
+                       y+h/2+value_at(c,'pos_y',t)*h/self.canvas[1])
+        angle=value_at(c,'rotation',t)
+        return center,scale,angle,w,h
+
+    def _selection_handle(self,point):
+        if self.selection is None:
+            return None
+        center,scale,angle,w,h=self._selection_geometry()
+        rotation=QTransform().rotate(angle)
+        corners=[center+rotation.map(QPointF(ix*w*scale*.45,iy*h*scale*.45))
+                 for ix,iy in ((-1,-1),(1,-1),(-1,1),(1,1))]
+        index=min(range(4),key=lambda n:(point-corners[n]).manhattanLength())
+        if (point-corners[index]).manhattanLength()<=15:
+            return corners[index],corners[index^3],scale,index
+        return None
+
+    def _resize_values(self,point):
+        origin,edge,fixed,scale=self._resize_drag
+        axis=edge-fixed
+        delta=point-origin
+        dot=QPointF.dotProduct
+        factor=max(.05/scale,min(3./scale,1.+dot(delta,axis)/max(1e-6,dot(axis,axis))))
+        return factor,axis*((factor-1.)/2)
+
     def mousePressEvent(self,event):
+        if self.region_mode and event.button()==Qt.MouseButton.LeftButton:
+            self._region_origin=self._region_end=event.position()
+            event.accept();return
+        if self.color_sample_mode and event.button()==Qt.MouseButton.LeftButton:
+            if self.pixmap is not None:
+                x,y,w,h=self._image_geometry()
+                px,py=event.position().x(),event.position().y()
+                if w>0 and h>0 and x<=px<x+w and y<=py<y+h:
+                    image=self.pixmap.toImage()
+                    ix=max(0,min(image.width()-1,int((px-x)*image.width()/w)))
+                    iy=max(0,min(image.height()-1,int((py-y)*image.height()/h)))
+                    color=image.pixelColor(ix,iy)
+                    if color.isValid():
+                        self.color_sample_mode=False
+                        self.unsetCursor()
+                        self.color_sampled.emit(color.name().upper())
+                        event.accept();return
+            event.accept();return
         if self.pixmap is None and self.selection is None and event.button()==Qt.MouseButton.LeftButton:
             rect=self._welcome_button_rect()
             if rect.contains(event.position().toPoint()):
                 self.import_requested.emit()
                 event.accept();return
         if self.selection is not None and event.button()==Qt.MouseButton.LeftButton:
+            handle=self._selection_handle(event.position())
+            if handle:
+                edge,fixed,scale,index=handle
+                self._resize_position=event.position()
+                self._resize_drag=(event.position(),edge,fixed,scale)
+                self.setCursor(Qt.CursorShape.SizeBDiagCursor if index in (1,2) else Qt.CursorShape.SizeFDiagCursor)
+                event.accept();return
             x,y,w,h=self._image_geometry()
             if x<=event.position().x()<=x+w and y<=event.position().y()<=y+h:
                 self._drag_origin=event.position()
+                if self.selection.kind=='text' and self.caption_background is None:
+                    self.caption_background_requested.emit()
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
                 event.accept();return
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self,event):
+        if self.region_mode and self._region_origin is not None:
+            rect=QRectF(self._region_origin,event.position()).normalized()
+            self._region_origin=None
+            x,y,w,h=self._image_geometry()
+            area=rect.intersected(QRectF(x,y,w,h))
+            if area.width()>=8 and area.height()>=8:
+                self.region_mode=False
+                self.unsetCursor()
+                self.region_selected.emit(((area.left()-x)/w,(area.top()-y)/h,
+                                           (area.right()-x)/w,(area.bottom()-y)/h))
+            self.update()
+            event.accept();return
+        if self._resize_drag is not None:
+            factor,delta=self._resize_values(event.position())
+            _,_,w,h=self._image_geometry()
+            self._resize_drag=None
+            self.unsetCursor()
+            self.update()
+            if abs(factor-1.)>1e-4:
+                self.resized.emit(factor,round(delta.x()*self.canvas[0]/max(1,w)),
+                                  round(delta.y()*self.canvas[1]/max(1,h)))
+            event.accept();return
         if self._drag_origin is not None:
             dx=event.position().x()-self._drag_origin.x()
             dy=event.position().y()-self._drag_origin.y()
@@ -191,32 +296,58 @@ class PreviewImage(QWidget):
         super().mouseReleaseEvent(event)
 
     def mouseMoveEvent(self,event):
+        if self.region_mode:
+            if self._region_origin is not None:
+                self._region_end=event.position()
+                self.update()
+            event.accept();return
+        if self._resize_drag is not None:
+            self._resize_position=event.position()
+            self.update()
+            event.accept();return
         if self._drag_origin is not None:
             self._drag_delta=(event.position().x()-self._drag_origin.x(),
                               event.position().y()-self._drag_origin.y())
             self.update()
             event.accept();return
+        if not self.color_sample_mode:
+            handle=self._selection_handle(event.position())
+            if handle:
+                self.setCursor(Qt.CursorShape.SizeBDiagCursor if handle[3] in (1,2) else Qt.CursorShape.SizeFDiagCursor)
+            else:
+                self.unsetCursor()
         super().mouseMoveEvent(event)
 
     def keyPressEvent(self,event):
+        if self.region_mode and event.key()==Qt.Key.Key_Escape:
+            self.region_mode=False
+            self._region_origin=None
+            self.unsetCursor()
+            self.region_cancelled.emit()
+            self.update()
+            event.accept();return
+        if event.key()==Qt.Key.Key_Escape and (self._resize_drag or self._drag_origin is not None):
+            self._resize_drag=self._drag_origin=None
+            self._drag_delta=(0.,0.)
+            self.unsetCursor()
+            self.update()
+            event.accept();return
         if (self.pixmap is None and self.selection is None and
                 event.key() in (Qt.Key.Key_Return,Qt.Key.Key_Enter,Qt.Key.Key_Space)):
             self.import_requested.emit()
             event.accept();return
         super().keyPressEvent(event)
 
-    def wheelEvent(self,event):
-        if self.selection is not None and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            self.scale_requested.emit(1.1 if event.angleDelta().y()>0 else 1/1.1)
-            event.accept();return
-        super().wheelEvent(event)
-
     def paintEvent(self,event):
         p=QPainter(self)
         p.fillRect(self.rect(),QColor('#070c15'))
-        if self.pixmap:
+        editing_caption=(self.selection is not None and self.selection.kind=='text' and
+                         self.caption_background is not None and
+                         (self._drag_origin is not None or self.preview_text is not None))
+        picture=self.caption_background if editing_caption else self.pixmap
+        if picture:
             rect=self.rect()
-            scaled=self.pixmap.scaled(rect.size(),Qt.AspectRatioMode.KeepAspectRatio,
+            scaled=picture.scaled(rect.size(),Qt.AspectRatioMode.KeepAspectRatio,
                                       Qt.TransformationMode.SmoothTransformation)
             x=(rect.width()-scaled.width())//2
             y=(rect.height()-scaled.height())//2
@@ -245,18 +376,26 @@ class PreviewImage(QWidget):
             p.setPen(QColor('#24170f'))
             button_font=QFont(self.font());button_font.setBold(True);p.setFont(button_font)
             p.drawText(QRectF(button),int(Qt.AlignmentFlag.AlignCenter),'Importar vídeo')
+        if self.region_mode:
+            if self._region_origin is not None:
+                p.setPen(QColor('#71d9fe'))
+                p.setBrush(QColor(113,217,254,44))
+                p.drawRect(QRectF(self._region_origin,self._region_end).normalized())
+            return
         if self.selection is not None:
             from PySide6.QtCore import QRectF
             x,y,w,h=self._image_geometry()
-            scale=max(.05,float(value_at(self.selection,'scale',self.selection_time)))
-            px=x+w/2+value_at(self.selection,'pos_x',self.selection_time)*w/self.canvas[0]
-            py=y+h/2+value_at(self.selection,'pos_y',self.selection_time)*h/self.canvas[1]
+            center,scale,angle,_,_=self._selection_geometry()
+            if self._resize_drag is not None:
+                factor,shift=self._resize_values(self._resize_position)
+                center+=shift
+                scale*=factor
+            px,py=center.x(),center.y()
             if self._drag_origin is not None:
                 px+=self._drag_delta[0];py+=self._drag_delta[1]
-            box=QRectF(px-w*scale*.45,py-h*scale*.45,w*scale*.9,h*scale*.9)
             p.save()
             p.translate(px,py)
-            p.rotate(value_at(self.selection,'rotation',self.selection_time))
+            p.rotate(angle)
             p.setPen(QColor('#71d9fe'))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(QRectF(-w*scale*.45,-h*scale*.45,w*scale*.9,h*scale*.9))
@@ -264,19 +403,18 @@ class PreviewImage(QWidget):
                           (-w*scale*.45,h*scale*.45),(w*scale*.45,h*scale*.45)):
                 p.fillRect(QRectF(hx-3,hy-3,6,6),QColor('#f8d57a'))
             p.restore()
-            if (self.selection.kind=='text' and
-                    (self._drag_origin is not None or self.preview_text is not None)):
+            if editing_caption:
                 from PySide6.QtCore import QRectF
                 text=(self.selection.text if self.preview_text is None else self.preview_text)
                 p.save();p.setFont(QFont(getattr(self.selection,'font_family','Arial'),
-                                         max(8,int(self.selection.font_size*min(w/self.canvas[0],h/self.canvas[1])/1.35)),
+                                         max(4,int(self.selection.font_size*scale*min(w/self.canvas[0],h/self.canvas[1])/1.35)),
                                          QFont.Weight.Bold))
                 p.setPen(QColor(getattr(self.selection,'font_color','#FFFFFF')))
                 bounds=QRectF(px-w*.43,py-h*.43,w*.86,h*.86)
                 p.drawText(bounds,int(Qt.AlignmentFlag.AlignCenter|Qt.TextFlag.TextWordWrap),text)
                 p.restore()
             p.setPen(QColor('#c1eaff'))
-            p.drawText(int(x+5),int(y+18),'Arraste para posicionar · Ctrl+roda: escala')
+            p.drawText(int(x+5),int(y+18),'Arraste para mover · Puxe um canto para redimensionar')
 
     def _welcome_button_rect(self):
         from PySide6.QtCore import QRect
@@ -329,16 +467,10 @@ class InfiniteTools(QScrollArea):
             sb=self.horizontalScrollBar()
             sb.blockSignals(True);sb.setValue(new);sb.blockSignals(False)
 
-    def wheelEvent(self,event):
-        dy=event.angleDelta().y() or event.angleDelta().x()
-        self.horizontalScrollBar().setValue(self.horizontalScrollBar().value()-dy)
-        event.accept()
-
-
 class SuggestionsDialog(QDialog):
     preview_requested=Signal(str,float,float)
 
-    def __init__(self,findings,title='Sugestoes',parent=None):
+    def __init__(self,findings,title='Sugestoes',parent=None,*,planning=False):
         super().__init__(parent)
         self.findings=findings
         self.setWindowTitle(title)
@@ -357,6 +489,9 @@ class SuggestionsDialog(QDialog):
         root.addWidget(info)
         description=QLabel('Confira o intervalo e o motivo. As sugestões podem cortar uma pausa '
                     'silenciosa ou acelerar gameplay sem fala; os arquivos originais permanecem intactos.')
+        if planning:
+            description.setText('Marque individualmente as falas que podem entrar no cálculo. '
+                                'Você ainda poderá revisar as sugestões antes de cortar.')
         description.setWordWrap(True);root.addWidget(description)
 
         navigation=QHBoxLayout()
@@ -382,8 +517,19 @@ class SuggestionsDialog(QDialog):
         self.review_interval.setStyleSheet('color:#f2f4f7;font-weight:750;font-size:13px;')
         card_layout.addWidget(self.review_interval)
         self.review_reason=QLabel('');self.review_reason.setWordWrap(True)
+        self.review_reason.setTextFormat(Qt.TextFormat.PlainText)
         self.review_reason.setStyleSheet('color:#bac2cc;')
         card_layout.addWidget(self.review_reason)
+        self.evidence_toggle=QToolButton()
+        self.evidence_toggle.setText('Ver evidências')
+        self.evidence_toggle.setCheckable(True)
+        self.evidence_details=QPlainTextEdit()
+        self.evidence_details.setReadOnly(True)
+        self.evidence_details.setMaximumHeight(110)
+        self.evidence_details.hide()
+        self.evidence_toggle.toggled.connect(self.evidence_details.setVisible)
+        card_layout.addWidget(self.evidence_toggle)
+        card_layout.addWidget(self.evidence_details)
         self.preview_button=QPushButton('▶  Ver trecho no monitor')
         self.preview_button.setToolTip('Busca o trecho na timeline e reproduz pela prévia principal do projeto.')
         self.preview_button.clicked.connect(self._preview_current)
@@ -448,7 +594,8 @@ class SuggestionsDialog(QDialog):
         lay.addStretch();scroll.setWidget(inside);root.addWidget(scroll)
         bulk=QHBoxLayout()
         select_visible=QPushButton('✓ Marcar visíveis')
-        select_visible.setToolTip('Marca apenas as sugestões que passam pelos filtros atuais.')
+        select_visible.setToolTip('Marca todas as sugestões elegíveis nos filtros atuais. '
+                                   'Mantém as marcações manuais e as de outros filtros.')
         select_visible.clicked.connect(lambda:self._set_visible(True))
         bulk.addWidget(select_visible)
         clear_visible=QPushButton('Desmarcar visíveis')
@@ -457,13 +604,14 @@ class SuggestionsDialog(QDialog):
         root.addLayout(bulk)
         bulk=QHBoxLayout()
         select_all=QPushButton('✓ Selecionar TODOS')
-        select_all.setToolTip('Marca de uma vez todas as sugestões, mesmo que haja centenas.')
+        select_all.setToolTip('Marca todas as sugestões elegíveis, inclusive as ocultas pelo filtro.')
         select_all.clicked.connect(lambda:self._set_all(True))
         bulk.addWidget(select_all)
         self.approve_all_button=QPushButton('✓ Aprovar e aplicar TODOS')
         self.approve_all_button.setObjectName('approveAllCuts')
         self.approve_all_button.setToolTip(
-            'Aplica os cortes e as acelerações selecionadas; a edição continua reversível por Undo.')
+            'Aplica os cortes e as acelerações elegíveis, incluindo as marcações manuais. '
+            'A edição continua reversível por Undo.')
         self.approve_all_button.setEnabled(bool(self.findings))
         self.approve_all_button.clicked.connect(self._approve_all)
         bulk.addWidget(self.approve_all_button)
@@ -484,16 +632,25 @@ class SuggestionsDialog(QDialog):
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|
                                   QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText('Aplicar apenas os marcados')
+        if planning:
+            buttons.button(QDialogButtonBox.StandardButton.Ok).setText('Calcular com os marcados')
+            self.approve_all_button.hide()
+            select_all.hide()
+            select_visible.hide()
         skip=buttons.addButton('Pular edições',QDialogButtonBox.ButtonRole.ActionRole)
         skip.setToolTip('Preserva transcrição e legendas solicitadas, sem aplicar cortes ou acelerações.')
         skip.clicked.connect(lambda:self.done(2))
+        if planning:
+            skip.setText('Calcular sem estas falas')
+            skip.setToolTip('Calcula a duração preservando as falas que exigem revisão.')
         buttons.accepted.connect(self.accept);buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
     def _approve_all(self):
         if not self.findings:return
         self._set_all(True)
-        self.accept()
+        if self.accepted_findings():
+            self.accept()
 
     def _preview_current(self):
         if not self.findings:return
@@ -502,21 +659,24 @@ class SuggestionsDialog(QDialog):
                                     float(finding.get('a',0)),float(finding.get('b',0)))
 
     def _set_all(self, checked: bool):
-        for finding,box in zip(self.findings,self.checks):
-            box.blockSignals(True)
-            box.setChecked(bool(checked and self._bulk_safe(finding)))
-            box.blockSignals(False)
-        self._update_count()
+        self._set_bulk(range(len(self.checks)), checked)
 
     @staticmethod
     def _bulk_safe(finding):
-        return (not finding.get('requires_individual_review') and
+        return (not finding.get('requires_individual_review') and not finding.get('_review_block_reason') and
                 'overlaps another module suggestion' not in (finding.get('risk_flags') or []))
 
     def _set_visible(self,checked: bool):
-        for finding,box in zip(self.findings,self.checks):
-            if box.isHidden():continue
-            box.blockSignals(True);box.setChecked(bool(checked and self._bulk_safe(finding)));box.blockSignals(False)
+        self._set_bulk(self._visible_indices(), checked)
+
+    def _set_bulk(self, indices, checked):
+        for index in indices:
+            if checked and not self._bulk_safe(self.findings[index]):
+                continue
+            box = self.checks[index]
+            box.blockSignals(True)
+            box.setChecked(checked)
+            box.blockSignals(False)
         self._update_count()
 
     def _apply_filters(self,*_):
@@ -526,7 +686,7 @@ class SuggestionsDialog(QDialog):
         for index,(finding,box) in enumerate(zip(self.findings,self.checks)):
             matches_type=kind=='all' or str(finding.get('type') or 'outro')==kind
             text=' '.join(str(finding.get(key,'')) for key in
-                          ('title','note','a','b','text')).casefold()
+                          ('title','note','a','b','text','evidence')).casefold()
             matches_text=not query or query in text
             shown=matches_type and matches_text
             box.setVisible(shown)
@@ -558,8 +718,13 @@ class SuggestionsDialog(QDialog):
 
     def _update_count(self, *args):
         n=sum(c.isChecked() for c in self.checks)
-        self.counter.setText(f'{n} de {len(self.checks)} edições selecionadas · '
-                             f'{len(self._visible_indices())} visíveis')
+        visible = self._visible_indices()
+        pending = sum(not self.checks[index].isChecked() and not self._bulk_safe(self.findings[index])
+                      for index in visible)
+        summary = f'{n} de {len(self.checks)} edições selecionadas · {len(visible)} visíveis'
+        if pending:
+            summary += f' · {pending} fora da seleção em massa'
+        self.counter.setText(summary)
         self._update_current()
 
     def _update_current(self):
@@ -569,6 +734,8 @@ class SuggestionsDialog(QDialog):
             self.review_position.setText('Nenhuma sugestão visível')
             self.review_interval.setText('Altere os filtros para mostrar sugestões.')
             self.review_reason.setText('')
+            self.evidence_toggle.hide()
+            self.evidence_details.hide()
             self.previous_button.setEnabled(False);self.next_button.setEnabled(False)
             self.keep_button.setEnabled(False);self.cut_button.setEnabled(False)
             return
@@ -580,9 +747,27 @@ class SuggestionsDialog(QDialog):
             position=(f'Sugestão {visible.index(self.current_index)+1} de '
                       f'{len(visible)} visíveis · {total} total')
         self.review_position.setText(position)
-        self.review_interval.setText(
-            f"{finding.get('title','Trecho')}  ·  {finding.get('a',0):.2f}–{finding.get('b',0):.2f}s")
-        self.review_reason.setText('Por que a IA marcou: '+str(finding.get('note','Revisão manual solicitada.')))
+        start,end=finding.get('a',0),finding.get('b',0)
+        project=getattr(self.parent(),'project',None)
+        clip=project.clip(finding.get('clip_id')) if project else None
+        if clip and clip.speed>0:
+            left=clip.timeline_start+start/clip.speed
+            right=clip.timeline_start+end/clip.speed
+            interval=f"{finding.get('title','Trecho')} · {left:.2f}–{right:.2f} s na timeline"
+        else:
+            interval=f"{finding.get('title','Trecho')}  ·  {start:.2f}–{end:.2f}s"
+        self.review_interval.setText(interval)
+        blocked_reason=finding.get('_review_block_reason')
+        if blocked_reason:
+            self.review_reason.setText(f'Aplicação bloqueada · {blocked_reason}')
+        else:
+            self.review_reason.setText('Motivo da sugestão · '+str(finding.get('note','Revisão manual solicitada.')))
+        details=list(dict.fromkeys(str(value) for value in
+                      (*(finding.get('evidence') or ()),*(finding.get('risk_flags') or ()),
+                       finding.get('_review_block_reason')) if value))
+        self.evidence_details.setPlainText('\n'.join('• '+value for value in details))
+        self.evidence_toggle.setVisible(bool(details))
+        self.evidence_details.setVisible(bool(details) and self.evidence_toggle.isChecked())
         if finding.get('type')=='speedup':
             speed=float(finding.get('speed',2.0))
             self.cut_button.setText(f'⚡ Acelerar {speed:g}×')
@@ -623,6 +808,7 @@ class TranscriptDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        install_wheel_policy(QApplication.instance())
         _register_windows_ui_fonts()
         self.project=Project()
         self.history=[]
@@ -634,6 +820,12 @@ class MainWindow(QMainWindow):
         self.active_track_id=self.project.tracks[0].id
         self.workers=set()
         self._autosave_task=None
+        self._recovery_id=uuid4().hex
+        self._recovery_state=None
+        self._recovery_origin=('',None)
+        self._recovery_serial=0
+        self._recovery_pool=QThreadPool(self)
+        self._recovery_pool.setMaxThreadCount(1)
         self._project_io_lock=threading.Lock()
         self._closing=False
         self._open_error_dialogs=set()
@@ -694,12 +886,15 @@ class MainWindow(QMainWindow):
         self.refresh()
         self.autosave=QTimer(self)
         self.autosave.timeout.connect(self._autosave)
-        self.autosave.start(120_000)
+        self.autosave.start(10_000)
+        self._recovery_debounce=QTimer(self)
+        self._recovery_debounce.setSingleShot(True)
+        self._recovery_debounce.timeout.connect(self._autosave)
 
     def _hide_auxiliary_scrollbars(self):
         """Keep content scrollable while reserving visible bars for the timeline."""
         for area in self.findChildren(QAbstractScrollArea):
-            if area is self.timeline.view:
+            if area in (self.timeline.view,self.props_scroll):
                 continue
             area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -746,10 +941,12 @@ class MainWindow(QMainWindow):
                  ('Desfazer',self.undo),('Refazer',self.redo),
                  ('Ajustar timeline',self.fit_timeline),
                  ('Marcador [M]',self.add_marker),
+                 ('Fechar lacunas por camada…',self.choose_gap_layer),
                  ('Ripple excluir',self.ripple_delete_selected),
                  ('Roll · ajustar emenda',self.roll_edit_selected),
                  ('Dissolvência',self.make_transition),
                  ('Agrupar',self.group_selected),('Separar áudio',self.separate_audio),
+                 ('Vincular seleção ao Chroma Key',self.link_selected_chroma_fill),
                  ('Criar proxies',self.create_proxies),
                  ('⚙ Ações IA · escolher alcance',self.open_actions),
                  ('▶ Edição completa · marcar funções',self.open_actions),
@@ -840,7 +1037,11 @@ class MainWindow(QMainWindow):
         self.preview_image=PreviewImage()
         self.preview_image.import_requested.connect(self.import_media)
         self.preview_image.transformed.connect(self.move_in_preview)
-        self.preview_image.scale_requested.connect(self.zoom_in_preview)
+        self.preview_image.resized.connect(self.zoom_in_preview)
+        self.preview_image.color_sampled.connect(self._accept_chroma_sample)
+        self.preview_image.region_selected.connect(self._accept_chroma_region)
+        self.preview_image.region_cancelled.connect(self._cancel_chroma_tracking)
+        self.preview_image.caption_background_requested.connect(self._prepare_caption_background)
         self.video=QVideoWidget()
         self.preview_stack.addWidget(self.preview_image)
         self.preview_stack.addWidget(self.video)
@@ -869,7 +1070,7 @@ class MainWindow(QMainWindow):
         # Propriedades fixas na direita. Conteudo interno quebra verticalmente.
         self.props_scroll=QScrollArea()
         self.props_scroll.setWidgetResizable(True)
-        self.props_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.props_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.props_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.props_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.props_inner=QWidget()
@@ -881,8 +1082,11 @@ class MainWindow(QMainWindow):
         self.side_tabs=QTabWidget()
         self.actions_panel=ActionsPanel(self)
         self.actions_panel.on_execute=self.execute_modular
-        self.actions_panel.on_execute_plan=self.execute_automatic_cleanup
+        self.actions_panel.on_execute_plan=lambda actions:self.execute_automatic_cleanup(actions,direct_apply=True)
         self.actions_panel.on_clipper=self.open_clipper
+        target_button=QPushButton('Prévia por duração-alvo…')
+        target_button.clicked.connect(self._open_duration_preview)
+        self.actions_panel.widget().layout().insertWidget(4,target_button)
         self.side_tabs.addTab(self.actions_panel, 'Assistente IA')
         self.side_tabs.addTab(self.props_scroll, 'Propriedades')
         self.narration_panel=NarrationPanel(self)
@@ -894,6 +1098,9 @@ class MainWindow(QMainWindow):
         self.narration_panel.multivoice_panel.on_export=self.export_multivoice_script
         self.narration_panel.on_prepare_voice=self.prepare_narration_voice
         self.narration_panel.on_transcribe_reference=self.transcribe_narration_reference
+        self.narration_panel.on_verify_last=self.verify_last_narration
+        self.narration_panel.on_compare_identity=self.compare_last_narration_identity
+        self.narration_panel.on_regenerate_segment=self.regenerate_narration_segment_ui
         self.narration_panel.on_use_transcript=self.use_selected_transcript
         self.narration_panel.on_voice_eq_begin=self.begin_voice_eq_edit
         self.narration_panel.on_voice_eq_change=self.apply_voice_eq_edit
@@ -910,6 +1117,8 @@ class MainWindow(QMainWindow):
         self.captions_panel.preset_requested.connect(self.apply_caption_preset)
         self.captions_panel.preset_all_requested.connect(self.apply_caption_preset_all)
         self.side_tabs.addTab(self.captions_panel, 'Legendas')
+        self.director_panel=DirectorPanel(self)
+        self.side_tabs.addTab(self.director_panel,'Diretor')
         self._apply_compact_tabs(self.width()<1180)
         self.narration_panel.setMinimumWidth(0)
         self.narration_panel.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Expanding)
@@ -934,6 +1143,10 @@ class MainWindow(QMainWindow):
         timeline_heading.setWordWrap(False)
         bar.addWidget(timeline_heading)
         bar.addWidget(self.tool_scroll,1)
+        close_gaps_button=QPushButton('Fechar lacunas')
+        close_gaps_button.setToolTip('Escolha uma camada para fechar as lacunas. Shift+J usa a seleção.')
+        close_gaps_button.clicked.connect(self.choose_gap_layer)
+        bar.addWidget(close_gaps_button)
         bar.addStretch()
         self.track_combo=QComboBox()
         self.track_combo.setMinimumWidth(92)
@@ -985,6 +1198,9 @@ class MainWindow(QMainWindow):
             ('Dissolvência','DIS',self.make_transition),
             ('Marcador','M',self.add_marker),
             ('Agrupar','AGR',self.group_selected),
+            ('Desagrupar','DES',self.ungroup_selected),
+            ('Vincular ao Chroma Key','CK',self.link_selected_chroma_fill),
+            ('Fechar lacunas por camada','J',self.choose_gap_layer),
             ('Separar áudio','A/V',self.separate_audio),
             ('Proxy leve','PRX',self.create_proxies),
             ('Reduzir zoom','−',lambda:self.zoom_timeline(1/1.25)),
@@ -1008,33 +1224,37 @@ class MainWindow(QMainWindow):
                 btn.setObjectName('timelineSlideNumeric')
                 btn.setToolTip('Slide numérico em segundos: move o clipe entre os vizinhos e preserva a duração da sequência.')
                 btn.setAccessibleName('Ajustar Slide numericamente em segundos')
+            elif title=='Vincular ao Chroma Key':
+                btn.setToolTip('Vincular dois blocos sobrepostos ao Chroma Key [Ctrl+Shift+K]')
             btn.clicked.connect(fn)
             self._add_timeline_tool(btn)
         self.timeline_tool_layout.addStretch(1)
-        hint2=QLabel('De cima para baixo: FRENTE → FUNDO  |  V: selecionar  ·  B: lamina  ·  '
-                     'Ctrl+clique: multipla  ·  Ctrl+roda: zoom  ·  Shift+roda: subir/descer'
-                     '  ·  roda: esquerda/direita  ·  J: -2s / K: pausa / L: reproduzir'
-                     '  ·  , / .: quadro anterior/próximo')
+        hint2=QLabel('V Selecionar  ·  B Cortar  ·  Ctrl+clique Seleção múltipla  ·  +/− na barra: Zoom')
+        hint2.setToolTip('Roda para rolar na vertical. Ctrl+roda para rolar na horizontal. '
+                         'J/K/L: voltar, pausar e reproduzir. Vírgula/ponto: quadro anterior/próximo.')
         hint2.setWordWrap(True)
         hint2.setObjectName('hint')
         bl.addWidget(hint2)
         self.timeline=TimelineWidget()
         self.timeline.selected_changed.connect(self.selection_changed)
-        self.timeline.seek_requested.connect(self.seek_to)
-        self.timeline.clip_move_requested.connect(self.move_clip)
-        self.timeline.clip_trim_requested.connect(self.trim_clip)
-        self.timeline.slide_requested.connect(self._slide_dragged)
-        self.timeline.split_requested.connect(self.split_on_blade)
+        self.timeline.transition_dropped.connect(self._drop_transition)
+        self.timeline.director_dropped.connect(self._drop_director_preset)
+        self.timeline.seek_requested.connect(lambda at:self.seek_to(at,allow_beyond=True))
+        queued=Qt.ConnectionType.QueuedConnection
+        self.timeline.clip_move_requested.connect(self.move_clip,queued)
+        self.timeline.clip_trim_requested.connect(self.trim_clip,queued)
+        self.timeline.slide_requested.connect(self._slide_dragged,queued)
+        self.timeline.split_requested.connect(self.split_on_blade,queued)
         self.timeline.media_dropped.connect(self.on_media_drop)
         self.timeline.track_change_requested.connect(self.track_action)
         self.timeline.mode_changed.connect(self._mode_status)
         self.timeline.context_action_requested.connect(self.timeline_context_action)
-        self.timeline.batch_move_requested.connect(self.batch_move)
-        self.timeline.volume_keyframe_changed.connect(self.move_volume_keyframe)
-        self.timeline.volume_keyframe_delete_requested.connect(self.delete_volume_keyframe_at)
-        self.timeline.audio_fade_changed.connect(self.set_audio_fade)
-        self.timeline.keyframe_time_changed.connect(self.move_keyframe_time)
-        self.timeline.keyframe_delete_requested.connect(self.delete_keyframe_at)
+        self.timeline.batch_move_requested.connect(self.batch_move,queued)
+        self.timeline.volume_keyframe_changed.connect(self.move_volume_keyframe,queued)
+        self.timeline.volume_keyframe_delete_requested.connect(self.delete_volume_keyframe_at,queued)
+        self.timeline.audio_fade_changed.connect(self.set_audio_fade,queued)
+        self.timeline.keyframe_time_changed.connect(self.move_keyframe_time,queued)
+        self.timeline.keyframe_delete_requested.connect(self.delete_keyframe_at,queued)
         self.timeline.play_toggle_requested.connect(self.toggle_play)
         bl.addWidget(self.timeline,1)
         self.workspace_splitter.addWidget(timeline_box)
@@ -1058,6 +1278,7 @@ class MainWindow(QMainWindow):
 
     def _header_project_action(self,action):
         callback={'new':self.new_project,'open':self.open_project,'save':self.save_project,
+                  'recovery':self.manage_project_recovery,
                   'reset_layout':self.restore_default_layout}.get(action)
         if callback:callback()
 
@@ -1125,6 +1346,11 @@ class MainWindow(QMainWindow):
         QListWidget::item:selected{background:#653c21;}
         QScrollBar:horizontal{background:transparent;height:0px;margin:0;border:0;}
         QScrollBar:vertical{background:transparent;width:0px;margin:0;border:0;}
+        QScrollBar#narrationPanelVerticalScrollBar:vertical{
+            background:#14181e;width:10px;margin:1px;border:1px solid #30343b;}
+        QScrollBar#narrationPanelVerticalScrollBar::handle:vertical{
+            background:#59616b;border:1px solid #6b737e;border-radius:4px;min-height:28px;}
+        QScrollBar#narrationPanelVerticalScrollBar::handle:vertical:hover{background:#77818d;}
         QScrollBar#timelineHorizontalScrollBar:horizontal{background:#14181e;height:12px;}
         QScrollBar#timelineVerticalScrollBar:vertical{background:#14181e;width:12px;}
         QScrollBar::handle:horizontal,QScrollBar::handle:vertical{
@@ -1291,7 +1517,7 @@ class MainWindow(QMainWindow):
             volume=max(0,min(100,int(settings.value('ui/preview_volume',85))))
             self.transport.volume.setValue(volume)
             zoom=float(settings.value('ui/timeline_zoom',21.0))
-            if 3.0<=zoom<=180.0:
+            if .2<=zoom<=TIMELINE_MAX_ZOOM:
                 self.timeline.view.pps=zoom
             raw_snap=settings.value('ui/timeline_snapping',True)
             snapping=(raw_snap if isinstance(raw_snap,bool)
@@ -1315,19 +1541,22 @@ class MainWindow(QMainWindow):
     def _shortcuts(self):
         shortcuts=[('Ctrl+I',self.import_media),('Ctrl+S',self.save_project),
                    ('Ctrl+O',self.open_project),('Ctrl+N',self.new_project),
-                   ('Ctrl+C',self.copy_selected_clips),('Ctrl+V',self.paste_clips),
+                   ('Ctrl+C',self.copy_selected_clips),('Ctrl+X',self.cut_selected_clips),
+                   ('Ctrl+V',self.paste_clips),
                    ('Ctrl+Z',self.undo),('Ctrl+Y',self.redo),
                    ('Delete',self.delete_clips),
                    ('Ctrl+K',self.split_at_cursor),
                    ('Ctrl+Shift+Delete',self.ripple_delete_selected),
+                   ('Shift+J',self.close_selected_gaps),
                    ('Ctrl+G',self.group_selected),('Ctrl+Shift+G',self.ungroup_selected),
+                   ('Ctrl+Shift+K',self.link_selected_chroma_fill),
                    ('M',self.add_marker),('F',self.fit_timeline),
                    ('S',lambda:self.snap_btn.setChecked(not self.snap_btn.isChecked())),
                    ('J',lambda:self.nudge_playhead(-2)),('K',self.pause_playback),
                    ('L',self.play_forward),(',',lambda:self.step_frame(-1)),
                    ('.',lambda:self.step_frame(1))]
-        editing_shortcuts={'Ctrl+C','Ctrl+V','Ctrl+Z','Ctrl+Y','Delete','Ctrl+K',
-                           'Ctrl+Shift+Delete','Ctrl+G','Ctrl+Shift+G'}
+        editing_shortcuts={'Ctrl+C','Ctrl+X','Ctrl+V','Ctrl+Z','Ctrl+Y','Delete','Ctrl+K',
+                           'Ctrl+Shift+Delete','Shift+J','Ctrl+G','Ctrl+Shift+G','Ctrl+Shift+K'}
         self._shortcut_actions={}
         for text,fn in shortcuts:
             action=QAction(self)
@@ -1343,7 +1572,7 @@ class MainWindow(QMainWindow):
                 callback()
             action.triggered.connect(dispatch)
             self._shortcut_actions[text]=action
-            if text in ('J','K','L',',','.','M','F','S','Ctrl+C','Ctrl+V'):
+            if text in ('J','K','L',',','.','M','F','S','Ctrl+C','Ctrl+X','Ctrl+V','Shift+J'):
                 action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
                 self.timeline.addAction(action)
             else:
@@ -1366,7 +1595,7 @@ class MainWindow(QMainWindow):
 
     def open_transitions(self):
         self.library.show_page('transitions')
-        self.statusBar().showMessage('Transições disponíveis: dissolvência, deslizar e zoom; selecione clipes adjacentes para aplicar.')
+        self.statusBar().showMessage('Arraste uma transição da biblioteca para a timeline.')
 
     def select_caption_from_panel(self,clip_id):
         clip=self.project.clip(str(clip_id))
@@ -1443,10 +1672,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _apply_caption_style_to_clip(clip, index, snapshot=False):
-        properties=preset_properties(int(index))
-        properties.pop('preset_name', None)
-        for name, value in properties.items():
-            setattr(clip, name, value)
+        apply_style(clip,int(index))
 
     def use_selected_transcript(self):
         """Extrai apenas palavras dos clipes selecionados, conforme tempo atual."""
@@ -1503,7 +1729,11 @@ class MainWindow(QMainWindow):
                 conditioning_mode='speaker-embedding-only'
             self.narration_panel.set_result(path,duration,result['cache_hit'],
                 result.get('engine',''),result.get('threads'),result.get('title',''),
-                result.get('reference_window'),conditioning_mode)
+                result.get('reference_window'),conditioning_mode,
+                result.get('source_text',''),result.get('spoken_text',''),
+                request.voice,request.consent,request,
+                narrative_interpretation=result.get('narrative_interpretation'),
+                bvi_result=result)
             self._register_narration_media(path)
             if add_to_timeline:
                 self.add_last_narration_to_timeline(path,duration,result['title'],position)
@@ -1518,6 +1748,122 @@ class MainWindow(QMainWindow):
             self._ai_busy=False
             self.narration_panel.busy(False)
         task.signals.finished.connect(finish)
+
+    def regenerate_narration_segment_ui(self, audio_path: str,
+                                        request: NarrationRequest,
+                                        segment_index: int):
+        """Regenerate one manifest-verified narration span without touching the source WAV."""
+        if self._ai_busy or self.active_task is not None:
+            QMessageBox.information(self,'Regenerar trecho',
+                'Aguarde o processamento atual antes de regenerar um trecho.')
+            self.narration_panel.busy(False)
+            return
+        from berofel.services.narration_service import regenerate_narration_segment
+        panel=self.narration_panel
+        prior_text=panel.last_spoken_text
+        prior_title=panel.last_title
+        self._ai_busy=True
+        panel.busy(True)
+
+        def ready(result):
+            path=result['path']
+            panel.set_result(path,result['duration'],False,request.engine,
+                request.thread_count,f'{prior_title} · trecho {segment_index + 1} regenerado',
+                conditioning_mode=('speaker-embedding-only'
+                    if request.engine in ('qwen3-tts-purec-mixed','qwen3-tts-purec-int8',
+                                          'qwen3-tts-native-q4','qwen3-tts-native-q4-balanced')
+                    else 'audio+transcript'),
+                source_text=request.text,spoken_text=prior_text,
+                voice_reference_path=request.voice,voice_consent=request.consent,
+                request=request,
+                narrative_interpretation=(result.get('generated_segment') or {}).get(
+                    'narrative_interpretation'),
+                bvi_result=result.get('generated_segment'))
+            self._register_narration_media(path)
+            panel.status.setText(
+                f'Trecho {segment_index + 1} regenerado. As demais amostras foram preservadas. '
+                'O WAV original continua disponível; a nova versão foi salva separadamente.')
+            self.statusBar().showMessage('Trecho regenerado em um novo WAV, sem substituir o original.')
+
+        task=self._task(regenerate_narration_segment,ready,audio_path,request,
+            segment_index,label='Qwen3-TTS · regeneração seletiva de narração')
+        if task is None:
+            self._ai_busy=False
+            panel.busy(False)
+            return
+        task.signals.finished.connect(lambda:(setattr(self,'_ai_busy',False),panel.busy(False)))
+
+    def verify_last_narration(self, audio_path: str, expected_text: str):
+        """Explicitly verify a completed narration with local Parakeet TDT."""
+        panel=self.narration_panel
+        if self._ai_busy or self.active_task is not None:
+            QMessageBox.information(self,'Verificar narração',
+                'Aguarde a tarefa atual terminar antes de verificar o áudio com Parakeet.')
+            panel.set_quality_check_busy(False)
+            return
+        from berofel.services.voice_intelligence.quality_inspector import (
+            inspect_generated_wav_with_parakeet,
+        )
+        def inspect(path,text,control=None,stage=None):
+            return inspect_generated_wav_with_parakeet(
+                path,text,control=control,stage=stage,threads=4)
+        def ready(result):
+            panel.set_quality_result(result)
+            self.statusBar().showMessage(
+                f"Verificação Parakeet concluída · WER {result['word_error_rate']:.1%} · "
+                f"CER {result['character_error_rate']:.1%}; revise a transcrição e o áudio.")
+        task=self._task(inspect,ready,audio_path,expected_text,
+            label='Verificar texto da narração · Parakeet TDT v3 ONNX INT8/CPU',
+            finish_before_success=True)
+        if task is None:
+            panel.set_quality_check_busy(False)
+            return
+        task.signals.finished.connect(lambda:panel.set_quality_check_busy(False))
+
+    def compare_last_narration_identity(self, audio_path: str, reference_path: str,
+                                        engine: str, threads: int | None,
+                                        consent: bool):
+        """Run an explicit Pure C x-vector diagnostic and restore its server."""
+        panel=self.narration_panel
+        if self._ai_busy or self.active_task is not None:
+            QMessageBox.information(self,'Comparar identidade vocal',
+                'Aguarde a tarefa atual terminar antes de comparar as vozes.')
+            panel.set_identity_check_busy(False)
+            return
+        if engine not in ('qwen3-tts-purec-mixed','qwen3-tts-purec-int8'):
+            panel.set_identity_check_busy(False)
+            QMessageBox.information(self,'Comparar identidade vocal',
+                'A comparação exige uma narração gerada pelo backend Pure C selecionado.')
+            return
+        from berofel.services.qwen3_purec_tts import compare_generated_voice_identity
+        def compare(path, reference, selected_engine, thread_count, authorized,
+                    control=None, stage=None):
+            result=compare_generated_voice_identity(
+                reference, path, consent=authorized, engine=selected_engine,
+                thread_count=thread_count, control=control, stage=stage)
+            try:
+                from berofel.services.voice_intelligence.bvi34_integration import diagnose_pair
+                result['bvi34_diagnostic']=diagnose_pair(
+                    reference,path,cosine_similarity=result.get('cosine_similarity'))
+            except Exception as exc:
+                # BVI 3.4 is an optional read-only diagnostic. Its failure must
+                # not discard the existing Pure C comparison or change audio.
+                result['bvi34_diagnostic']={
+                    'status':'unavailable','calibration_status':'pending',
+                    'reason':type(exc).__name__, 'audio_modified':False,
+                    'profile_modified':False, 'autoplay':False}
+            return result
+        def ready(result):
+            panel.set_identity_result(result)
+            self.statusBar().showMessage(
+                'Diagnóstico BVI 3.4 concluído; calibração pendente. '
+                'O escore x-vector é auxiliar e não calibrado.')
+        task=self._task(compare,ready,audio_path,reference_path,engine,threads,consent,
+            label='Comparar x-vectors · Qwen3 Pure C · CPU')
+        if task is None:
+            panel.set_identity_check_busy(False)
+            return
+        task.signals.finished.connect(lambda:panel.set_identity_check_busy(False))
 
     def _refresh_media_library(self):
         """Refresh visible media references without stopping the transport."""
@@ -1666,6 +2012,7 @@ class MainWindow(QMainWindow):
             cursor = result.timeline_start
             clips = []
             line_by_id = {line.id: line for line in result.lines}
+            gaps = result.gaps_after()
             for line in sorted(result.lines, key=lambda item: item.number):
                 if line.status != 'generated' or not Path(line.audio_path).is_file():
                     continue
@@ -1682,7 +2029,7 @@ class MainWindow(QMainWindow):
                     insert_at = old_start
                 else:
                     insert_at = cursor
-                    insertion_delta = line.duration + result.pause_ms / 1000.0
+                    insertion_delta = line.duration + gaps[line.id]
                     if (insertion_delta > 0 and
                             not self.project.reflow_narration_script_after_replacement(
                                 result.id, '', insert_at, insert_at, insertion_delta)):
@@ -1698,7 +2045,7 @@ class MainWindow(QMainWindow):
                 if line.audio_path not in self.project.media:
                     self.project.media.append(line.audio_path)
                 clips.append(clip)
-                cursor += line.duration + result.pause_ms / 1000.0
+                cursor = clip.timeline_end + gaps[line.id]
             result.lines = [line_by_id[line.id] for line in sorted(result.lines, key=lambda item:item.number)]
             checkpoint_warning = ''
             if self.project.path:
@@ -1713,13 +2060,13 @@ class MainWindow(QMainWindow):
             if self.project.path:
                 self._save_at(self.project.path)
             panel.set_active_script(result)
-            generated = [line for line in result.lines if not line.cache_hit]
-            generated_audio = sum(line.duration for line in generated)
-            inference_seconds = sum(line.generation_seconds for line in generated)
-            rtf = inference_seconds / generated_audio if generated_audio > 0 else 0.0
+            generated_audio = sum(line.synthesized_seconds for line in result.lines)
+            inference_seconds = sum(line.generation_seconds for line in result.lines)
+            rtf = (f'RTF de síntese {inference_seconds / generated_audio:.2f}' if generated_audio
+                   else 'fila atendida pelo cache')
             used_profiles = {result.voices[line.voice_id]['profile_id']
                              for line in result.lines if line.voice_id in result.voices}
-            telemetry = (f' · RTF {rtf:.2f} · primeira fala disponível '
+            telemetry = (f' · {result.engine_id} · {rtf} · primeira fala disponível '
                          f'{result.first_audio_ready_seconds:.1f}s · fila {result.total_seconds:.1f}s')
             if result.engine_id in ('qwen3-tts-native-q4','qwen3-tts-native-q4-balanced'):
                 telemetry += (f' · perfis preparados {result.profile_preparation_seconds:.1f}s'
@@ -1814,12 +2161,16 @@ class MainWindow(QMainWindow):
             if (latest_line is None or latest_line.text != original.text
                     or latest_line.voice_id != original.voice_id
                     or latest.engine_id != work.engine_id
+                    or latest.reading_mode != work.reading_mode
+                    or latest.sampling_profile != work.sampling_profile
                     or latest.voices.get(latest_line.voice_id, {}).get('profile_id')
                     != work.voices.get(latest_line.voice_id, {}).get('profile_id')):
                 raise RuntimeError('O texto, a voz ou o perfil mudou durante a geração. '
                                    'O resultado antigo não foi aplicado; gere novamente com os dados atuais.')
             current = latest
             original = latest_line
+            original.leading_quiet = replacement.leading_quiet
+            original.trailing_quiet = replacement.trailing_quiet
             clip = next((item for item in self.project.clips
                          if item.narration_script_id == current.id
                          and item.narration_line_id == line_id), None)
@@ -1850,7 +2201,7 @@ class MainWindow(QMainWindow):
                             narration_script_id=current.id, narration_line_id=line_id,
                             narration_voice_id=original.voice_id)
                 self.project.add_clip(clip)
-                delta += current.pause_ms / 1000.0
+                delta += current.gaps_after()[line_id]
             clip.source = replacement.audio_path
             clip.start = 0.0
             clip.end = replacement.duration
@@ -1866,6 +2217,9 @@ class MainWindow(QMainWindow):
             original.error = ''
             original.clip_id = clip.id
             original.generation_seconds = replacement.generation_seconds
+            original.synthesized_seconds = replacement.synthesized_seconds
+            original.leading_quiet = replacement.leading_quiet
+            original.trailing_quiet = replacement.trailing_quiet
             original.model_load_seconds = replacement.model_load_seconds
             original.profile_prepare_seconds = replacement.profile_prepare_seconds
             original.first_audio_seconds = replacement.first_audio_seconds
@@ -1903,6 +2257,7 @@ class MainWindow(QMainWindow):
 
     def _multivoice_line_position(self, script, line_id: str) -> float:
         cursor = script.timeline_start
+        gaps = script.gaps_after()
         for line in sorted(script.lines, key=lambda item: item.number):
             if line.id == line_id:
                 return cursor
@@ -1910,9 +2265,9 @@ class MainWindow(QMainWindow):
                          if item.narration_script_id == script.id and
                          item.narration_line_id == line.id), None)
             if clip:
-                cursor = clip.timeline_end + script.pause_ms / 1000.0
+                cursor = clip.timeline_end + gaps[line.id]
             else:
-                cursor += script.pause_ms / 1000.0
+                cursor += gaps[line.id]
         return cursor
 
     def export_multivoice_script(self, script):
@@ -1991,10 +2346,11 @@ class MainWindow(QMainWindow):
                 clip.title = f'{line.number:03d} · {line.character_name or line.voice_id}'
         if all(line.id in available for line in script.lines):
             cursor = script.timeline_start
+            gaps = script.gaps_after()
             for line in sorted(script.lines, key=lambda item: item.number):
                 clip = available[line.id]
                 clip.timeline_start = cursor
-                cursor += clip.duration + script.pause_ms / 1000.0
+                cursor += clip.duration + gaps[line.id]
         self.project.narration_scripts = [item for item in self.project.narration_scripts
                                           if item.get('id') != script.id]
         if self.project.path:
@@ -2025,7 +2381,8 @@ class MainWindow(QMainWindow):
             lambda:panel.set_reference_transcription_busy(False))
 
     def prepare_narration_voice(self,reference: str,reference_text: str,name: str='',
-                                thread_count: int | None = None):
+                                thread_count: int | None = None,
+                                profile_id: str | None = None):
         """Warm the shared Base model and prepare a reusable profile prompt."""
         if self._ai_busy or self.active_task is not None:
             self.narration_panel.status.setText(
@@ -2067,6 +2424,16 @@ class MainWindow(QMainWindow):
             self._ai_busy=True
             self.narration_panel.busy(True)
             def purec_ready(result):
+                if profile_id and result.get('path'):
+                    try:
+                        self.narration_panel.voice_profiles.bind_purec_fingerprint(
+                            profile_id,result['path'],engine=engine,
+                            source_sha256=result.get('voice_sha256',''),
+                            model_key=result.get('model_key',''))
+                    except (OSError,ValueError,KeyError):
+                        # The existing voice cache remains usable; profile
+                        # metadata is descriptive and must not block narration.
+                        pass
                 cached='já estava preparado' if result.get('cache_hit') else 'preparado e armazenado localmente'
                 self.narration_panel.status.setText(
                     f'Perfil Pure C {cached}. A voz será reutilizada enquanto o modelo estiver ativo.')
@@ -2132,23 +2499,42 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage('Ferramentas da timeline disponíveis na faixa vertical ao lado da biblioteca.',4000)
 
     def snapshot(self):
-        self.history.append(copy.deepcopy(self.project))
+        self.history.append(self._copy_edit_state(self.history[-1] if self.history else None))
         if len(self.history)>80: self.history.pop(0)
         self.future.clear()
+        self._request_recovery()
+
+    def _copy_edit_state(self,previous):
+        # Undo and recovery snapshots are never edited. Reuse their large,
+        # unchanged word lists instead of cloning them on every timeline edit.
+        memo={}
+        if previous is not None:
+            for field in ('transcripts','ai_coverage'):
+                current=getattr(self.project,field)
+                cached=getattr(previous,field)
+                if current==cached:
+                    memo[id(current)]=cached
+        return copy.deepcopy(self.project,memo)
 
     def undo(self):
         if self.history:
-            self.future.append(copy.deepcopy(self.project))
-            self.project=self.history.pop()
+            self.future.append(self._copy_edit_state(self.history[-1]))
+            self.project=copy.deepcopy(self.history.pop())
+            self._restore_pending_review()
             self.active_track_id=self.project.tracks[0].id
             self.refresh()
 
     def redo(self):
         if self.future:
-            self.history.append(copy.deepcopy(self.project))
-            self.project=self.future.pop()
+            self.history.append(self._copy_edit_state(self.future[-1]))
+            self.project=copy.deepcopy(self.future.pop())
+            self._restore_pending_review()
             self.active_track_id=self.project.tracks[0].id
             self.refresh()
+
+    def _restore_pending_review(self):
+        self._pending_review_findings=copy.deepcopy(self.project.review_queue) or None
+        self._pending_review_title=self.project.review_title
 
     def copy_selected_clips(self):
         selected=set(self.selected_ids)
@@ -2165,6 +2551,12 @@ class MainWindow(QMainWindow):
                                            if clip.id in selected])
         self.statusBar().showMessage(
             f'{len(self._clip_clipboard)} clipe(s) copiados, incluindo vínculos e legendas ancoradas. Ctrl+V para colar.')
+
+    def cut_selected_clips(self):
+        """Recorta para o clipboard mantendo lacunas, como o comando convencional."""
+        if not self.selected_ids:return
+        self.copy_selected_clips()
+        if self._clip_clipboard:self.delete_clips()
 
     def paste_clips(self):
         if not self._clip_clipboard:
@@ -2188,6 +2580,9 @@ class MainWindow(QMainWindow):
         for source in eligible:
             clip=copy.deepcopy(source)
             clip.id=id_map[source.id]
+            clip.director_source_id=''
+            clip.director_occurrence_id=''
+            clip.placed_transition={}
             clip.timeline_start=max(0.,round(source.timeline_start+delta,4))
             if clip.group_id:clip.group_id=group_map[clip.group_id]
             if clip.caption_anchor_clip_id in id_map:
@@ -2210,6 +2605,7 @@ class MainWindow(QMainWindow):
             f'{len(pasted)} clipe(s) colados no playhead. Ctrl+Z para desfazer.')
 
     def refresh(self,selection=None):
+        self._request_recovery()
         if hasattr(self,'live'):
             self.stop_playback()
         if hasattr(self,'aspect_ratio'):
@@ -2241,7 +2637,10 @@ class MainWindow(QMainWindow):
             if self.track_combo.itemData(i)==self.active_track_id:
                 self.track_combo.setCurrentIndex(i);break
         self.track_combo.blockSignals(False)
-        self.timeline.set_project(self.project,selected)
+        with QSignalBlocker(self.timeline):
+            self.timeline.set_project(self.project,selected)
+        selected=self.timeline.view.selected_ids()
+        self.selected_ids=selected
         chosen=self.project.clip(selected[0]) if len(selected)==1 else None
         visual_selection=(chosen if chosen and chosen.kind in ('video','image','text') else None)
         self.preview_image.set_selection(visual_selection,self.project.width,self.project.height,
@@ -2249,8 +2648,6 @@ class MainWindow(QMainWindow):
         if hasattr(self,'narration_panel'):
             lane=self.project.track(chosen.track_id) if chosen else None
             self.narration_panel.set_clip(chosen,editable=bool(lane and not lane.locked))
-        if chosen and chosen.kind=='text' and hasattr(self,'side_tabs'):
-            self.side_tabs.setCurrentWidget(self.captions_panel)
         self._update_properties()
         self.actions_panel.set_context(self.project,selected,self.active_track_id,
                                        self.timeline.view.cursor_time)
@@ -2313,13 +2710,15 @@ class MainWindow(QMainWindow):
         dialog=QDialog(self)
         dialog.setWindowTitle('Mixagem · '+track.name)
         layout=QVBoxLayout(dialog)
-        gain=QDoubleSpinBox(dialog);gain.setRange(0.,4.);gain.setDecimals(2)
-        gain.setSingleStep(.1);gain.setValue(max(0.,min(4.,float(track.volume))))
-        gain.setSuffix(' ×')
+        gain=self._gain_control(track.volume)
+        gain.setParent(dialog)
+        gain.setObjectName('trackGainDb')
+        gain.valueChanged.connect(lambda _:gain.setProperty('gainEdited',True))
         pan=QDoubleSpinBox(dialog);pan.setRange(-1.,1.);pan.setDecimals(2)
+        pan.setObjectName('trackPan')
         pan.setSingleStep(.1);pan.setValue(max(-1.,min(1.,float(track.pan))))
         pan.setToolTip('−1 = esquerda · 0 = centro · +1 = direita')
-        layout.addWidget(QLabel('Ganho da faixa (multiplicador linear)'))
+        layout.addWidget(QLabel('Volume da faixa'))
         layout.addWidget(gain)
         layout.addWidget(QLabel('Balanço estéreo (−1 esquerda · +1 direita)'))
         layout.addWidget(pan)
@@ -2328,13 +2727,14 @@ class MainWindow(QMainWindow):
         buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         if dialog.exec()!=QDialog.DialogCode.Accepted:return
-        if (abs(track.volume-gain.value())<1e-6 and
+        new_gain=self._linear_gain(gain) if gain.property('gainEdited') else track.volume
+        if (abs(track.volume-new_gain)<1e-6 and
                 abs(track.pan-pan.value())<1e-6):return
         self.snapshot()
-        track.volume=gain.value();track.pan=pan.value()
+        track.volume=new_gain;track.pan=pan.value()
         self.refresh(self.selected_ids)
         self.statusBar().showMessage(
-            f'Mixagem de {track.name}: ganho {track.volume:.2f}× · balanço {track.pan:+.2f}.')
+            f'Mixagem de {track.name} · {gain.text()} · balanço {track.pan:+.2f}.')
 
     def add_track(self):
         name,ok=QInputDialog.getText(self,'Nova camada universal',
@@ -2439,7 +2839,6 @@ class MainWindow(QMainWindow):
             lane=self.project.track(selected_clip.track_id) if selected_clip else None
             self.narration_panel.set_clip(selected_clip,editable=bool(lane and not lane.locked))
             if selected_clip and selected_clip.narration_script_id:
-                self.side_tabs.setCurrentWidget(self.narration_panel)
                 self.narration_panel.mode_tabs.setCurrentWidget(
                     self.narration_panel.multivoice_panel)
                 data=next((item for item in self.project.narration_scripts
@@ -2455,8 +2854,9 @@ class MainWindow(QMainWindow):
         if hasattr(self,'captions_panel'):
             self.captions_panel.set_context(self.project,ids)
         self._update_properties()
-        if selected_clip and selected_clip.kind=='text':
-            self.side_tabs.setCurrentWidget(self.captions_panel)
+        if ids:
+            self.side_tabs.setCurrentWidget(self.props_scroll)
+            self.props_scroll.verticalScrollBar().setValue(0)
         if hasattr(self,'actions_panel'):
             self.actions_panel.set_context(self.project,self.selected_ids,self.active_track_id,
                                            self.timeline.view.cursor_time)
@@ -2488,6 +2888,22 @@ class MainWindow(QMainWindow):
         spin.editingFinished.connect(lambda f=field,s=spin:self.change_prop(f,s.value()))
         self._property_row(label,spin)
 
+    @staticmethod
+    def _gain_control(gain):
+        spin=QDoubleSpinBox()
+        spin.setRange(-61.,20*math.log10(4.))
+        spin.setDecimals(2)
+        spin.setSingleStep(1.)
+        spin.setSpecialValueText('Mudo')
+        spin.setSuffix(' dB')
+        spin.setValue(max(-60.,20*math.log10(gain)) if gain>0 else -61.)
+        spin.setToolTip('0 dB mantém o nível original. Valores negativos reduzem o volume.')
+        return spin
+
+    @staticmethod
+    def _linear_gain(spin):
+        return 0. if spin.value()==spin.minimum() else min(4.,10**(spin.value()/20))
+
     def _update_properties(self):
         if not hasattr(self,'props_layout'):return
         while self.props_layout.count():
@@ -2495,15 +2911,50 @@ class MainWindow(QMainWindow):
             w=item.widget()
             if w:w.deleteLater()
         self._property_target_layout=None
-        self.props_layout.addWidget(self._section('INSPECTOR DO CLIP'))
+        self.props_layout.addWidget(self._section('PROPRIEDADES'))
         ids=self.selected_ids
         note=QLabel(f'{len(ids)} bloco(s) selecionado(s)')
         note.setWordWrap(True)
         self.props_layout.addWidget(note)
         if len(ids)!=1:
-            t=QLabel('Selecione um bloco para editar suas propriedades. '
-                     'Os comandos de dividir, excluir e analise de IA aceitam varios blocos selecionados.')
-            t.setWordWrap(True);self.props_layout.addWidget(t)
+            selected=[self.project.clip(cid) for cid in ids if self.project.clip(cid)]
+            editable=[c for c in selected if self.project.track_is_editable(c.track_id)]
+            compatible=[c for c in editable if c.kind in ('audio','video')]
+            if len(ids)>1 and compatible:
+                group=self._property_group('Aplicar propriedades à seleção')
+                self._property_target_layout=group.body_layout
+                values={round(c.volume,6) for c in compatible}
+                volume=self._gain_control(next(iter(values)) if len(values)==1 else 1.)
+                if len(values)>1:
+                    mixed=QLabel('Volume atual: Valores diferentes')
+                    self._property_target_layout.addWidget(mixed)
+                self._property_row(f'Volume geral · {len(compatible)} com áudio',volume)
+                apply_volume=QPushButton('Aplicar volume a compatíveis')
+                apply_volume.clicked.connect(lambda _,w=volume:self.apply_volume_many(
+                    [c.id for c in compatible],self._linear_gain(w)))
+                self._property_target_layout.addWidget(apply_volume)
+                speeds=[c for c in editable if c.kind in ('audio','video')]
+                speed=QDoubleSpinBox();speed.setRange(.25,10);speed.setSingleStep(.25)
+                speed.setDecimals(2);speed.setSuffix('×')
+                if speeds and len({round(c.speed,6) for c in speeds})==1:
+                    speed.setValue(speeds[0].speed)
+                else:
+                    speed.setValue(1.)
+                    mixed_speed=QLabel('Velocidade atual: Valores diferentes')
+                    self._property_target_layout.addWidget(mixed_speed)
+                self._property_row(f'Velocidade absoluta · {len(speeds)} AV',speed)
+                reflow=QCheckBox('Fechar lacunas elegíveis após aplicar')
+                reflow.setChecked(False);self._property_target_layout.addWidget(reflow)
+                apply_speed=QPushButton('Aplicar velocidade')
+                apply_speed.clicked.connect(lambda _,w=speed,r=reflow:self.apply_speed_many(
+                    [c.id for c in speeds],w.value(),r.isChecked()))
+                self._property_target_layout.addWidget(apply_speed)
+                self.props_layout.addWidget(QLabel(
+                    f'{len(selected)} selecionado(s) · {len(compatible)} compatível(is) com áudio · '
+                    f'{len(selected)-len(editable)} em faixa(s) bloqueada(s). Valores só mudam ao aplicar.'))
+            else:
+                t=QLabel('Selecione clipes compatíveis para editar propriedades em lote.')
+                t.setWordWrap(True);self.props_layout.addWidget(t)
             self.props_layout.addStretch();return
         c=self.project.clip(ids[0])
         if not c:return
@@ -2513,6 +2964,21 @@ class MainWindow(QMainWindow):
         text.setWordWrap(True)
         text.setStyleSheet('color:#bec5ce;background:#202329;border-left:3px solid #f5822b;padding:7px 8px;')
         self.props_layout.addWidget(text)
+
+        if c.kind in ('video','image') and self.project.track_is_editable(c.track_id):
+            transition=QPushButton('Transição para o próximo clipe…')
+            transition.clicked.connect(lambda:self.make_transition())
+            self.props_layout.addWidget(transition)
+
+        if c.kind in ('video','audio') and c.include_audio:
+            at=max(0.,self.timeline.view.cursor_time-c.timeline_start)
+            gain=self._gain_control(value_at(c,'volume',at))
+            gain.setObjectName('clipGainDb')
+            gain.setEnabled(self.project.track_is_editable(c.track_id))
+            gain.valueChanged.connect(lambda _:gain.setProperty('gainEdited',True))
+            gain.editingFinished.connect(lambda: self.change_prop('volume',self._linear_gain(gain))
+                                         if gain.property('gainEdited') and self.selected_ids==[c.id] else None)
+            self._property_row('Volume do clipe',gain)
 
         basic=self._property_group('Bloco e tempo')
         self._property_target_layout=basic.body_layout
@@ -2556,6 +3022,114 @@ class MainWindow(QMainWindow):
             for fld,description in [('crop_left','Recorte à esquerda'),('crop_right','Recorte à direita'),
                                     ('crop_top','Recorte em cima'),('crop_bottom','Recorte embaixo')]:
                 self._numeric_prop(c,fld,description+' (fração)',0,.45,step=.02)
+            chroma_title=QLabel('Chroma Key')
+            chroma_title.setStyleSheet('color:#ffad70;font-weight:750;padding-top:5px;')
+            self._property_target_layout.addWidget(chroma_title)
+            enabled=QCheckBox('Ativar Chroma Key')
+            enabled.setChecked(c.chroma_enabled)
+            enabled.setToolTip('Torna a cor escolhida transparente e revela o clipe que está atrás.')
+            enabled.toggled.connect(lambda value:self.change_prop('chroma_enabled',value))
+            self._property_target_layout.addWidget(enabled)
+            presets=QComboBox()
+            for label,color in [('Cor personalizada',None),('Verde','#00FF00'),('Azul','#0000FF'),
+                                ('Branco','#FFFFFF'),('Preto','#000000')]:presets.addItem(label,color)
+            current=presets.findData(c.chroma_color)
+            presets.setCurrentIndex(max(0,current))
+            presets.currentIndexChanged.connect(lambda index:self.change_prop(
+                'chroma_color',presets.currentData()) if presets.currentData() else None)
+            self._property_row('Cor a remover',presets)
+            sample_color=QPushButton('Conta-gotas no clipe selecionado…')
+            sample_color.setToolTip('Mostra um quadro isolado do clipe selecionado. Clique na cor que deseja remover.')
+            sample_color.clicked.connect(lambda:self._start_chroma_sample(c.id))
+            self._property_target_layout.addWidget(sample_color)
+            choose_color=QPushButton('Escolher cor personalizada…')
+            choose_color.clicked.connect(lambda:self._choose_chroma_color(c.id))
+            self._property_target_layout.addWidget(choose_color)
+            self._numeric_prop(c,'chroma_similarity','Tolerância da cor removida',0,1,step=.01)
+            self._numeric_prop(c,'chroma_softness','Suavidade da transição na borda',0,1,step=.01)
+            shadows=QCheckBox('Compensar sombras do fundo verde ou azul')
+            shadows.setChecked(c.chroma_shadows)
+            shadows.setEnabled(supports_filter('lut2') and self.project.track_is_editable(c.track_id))
+            shadows.setToolTip('Remove variações claras e escuras do mesmo tom. '
+                               'Desmarque para restringir o recorte à cor amostrada.')
+            shadows.toggled.connect(lambda value:self.change_prop('chroma_shadows',value))
+            self._property_target_layout.addWidget(shadows)
+            select_area=QPushButton('Delimitar área do Chroma Key…' if not c.chroma_region
+                                    else 'Redefinir área do Chroma Key…')
+            select_area.setToolTip('Arraste um retângulo na imagem original. O recorte afeta somente essa área.')
+            select_area.setEnabled(self.project.track_is_editable(c.track_id))
+            select_area.clicked.connect(lambda:self._start_chroma_region(c.id))
+            self._property_target_layout.addWidget(select_area)
+            if c.chroma_region:
+                from berofel.services.chroma_key import supports_contour
+                method=QComboBox()
+                method.addItem('Só cor', 'color')
+                if supports_contour(supports_filter):
+                    method.addItem('Cor + contorno', 'color_edges')
+                    method.addItem('Só contorno', 'edges')
+                method.setCurrentIndex(max(0,method.findData(c.chroma_region_method)))
+                method.currentIndexChanged.connect(
+                    lambda _:self.change_prop('chroma_region_method',method.currentData()))
+                self._property_row('Recorte na área',method)
+                if method.currentData()!='color':
+                    self._numeric_prop(c,'chroma_edge_level','Nível de realce das bordas',1,100,integer=True)
+                clear_area=QPushButton('Aplicar Chroma Key ao quadro inteiro')
+                clear_area.clicked.connect(lambda:self.change_prop('chroma_region',[]))
+                self._property_target_layout.addWidget(clear_area)
+            if c.chroma_enabled:
+                show_alpha=QPushButton('Ver transparência')
+                show_alpha.setToolTip('Mostra um quadro com fundo quadriculado onde não há imagem atrás.')
+                show_alpha.clicked.connect(lambda:self.render_current_frame(checkerboard=True))
+                self._property_target_layout.addWidget(show_alpha)
+            self._numeric_prop(c,'chroma_spill','Redução de reflexo',0,1,step=.05)
+            reset_key=QPushButton('Restaurar tolerância e bordas')
+            reset_key.clicked.connect(lambda:self._reset_chroma_tuning(c.id))
+            self._property_target_layout.addWidget(reset_key)
+            linked=self.project.clip(c.chroma_fill_clip_id) if c.chroma_fill_clip_id else None
+            hosts=[host for host in self.project.clips if host.chroma_fill_clip_id==c.id]
+            if hosts:
+                names=', '.join(host.title or Path(host.source).name for host in hosts)
+                note=QLabel(f'Bloco de preenchimento do Chroma Key de {names}. '
+                            'Ajuste a escala e a posição na prévia ou em Movimento e velocidade.')
+                note.setTextFormat(Qt.TextFormat.PlainText)
+                note.setWordWrap(True)
+                self._property_target_layout.addWidget(note)
+            if c.chroma_fill_clip_id:
+                title=(linked.title or Path(linked.source).name) if linked else 'Bloco ausente'
+                note=QLabel(f'Bloco vinculado: {title}')
+                note.setTextFormat(Qt.TextFormat.PlainText)
+                note.setWordWrap(True)
+                self._property_target_layout.addWidget(note)
+                if linked:
+                    adjust=QPushButton('Ajustar bloco vinculado')
+                    adjust.clicked.connect(lambda:self._select_chroma_fill(c,linked))
+                    self._property_target_layout.addWidget(adjust)
+                unlink=QPushButton('Desvincular bloco')
+                unlink.setEnabled(self.project.track_is_editable(c.track_id))
+                unlink.clicked.connect(lambda:self._set_chroma_fill(c.id,''))
+                self._property_target_layout.addWidget(unlink)
+            fill_button=QPushButton('Trocar imagem ou vídeo do recorte…' if c.chroma_fill_source
+                                    else 'Adicionar imagem ou vídeo ao recorte…')
+            fill_button.setEnabled(self.project.track_is_editable(c.track_id))
+            fill_button.setToolTip('Enquadra a mídia no clipe e mostra apenas a área da cor removida. '
+                                   'O vídeo repete sem áudio até o fim do clipe.')
+            fill_button.clicked.connect(lambda:self._choose_chroma_fill(c.id))
+            self._property_target_layout.addWidget(fill_button)
+            if c.chroma_fill_source:
+                fill_path=Path(c.chroma_fill_source)
+                name=QLabel(fill_path.name if fill_path.is_file() else f'Mídia ausente · {fill_path.name}')
+                name.setTextFormat(Qt.TextFormat.PlainText)
+                name.setWordWrap(True)
+                self._property_target_layout.addWidget(name)
+                remove_fill=QPushButton('Remover preenchimento do recorte')
+                remove_fill.setEnabled(self.project.track_is_editable(c.track_id))
+                remove_fill.clicked.connect(lambda:self._set_chroma_fill(c.id,''))
+                self._property_target_layout.addWidget(remove_fill)
+            if c.kind=='video' and c.chroma_enabled:
+                track_screen_button=QPushButton('Rastrear movimento em outra camada…')
+                track_screen_button.setEnabled(self.project.track_is_editable(c.track_id))
+                track_screen_button.clicked.connect(lambda:self._choose_chroma_tracking(c.id))
+                self._property_target_layout.addWidget(track_screen_button)
 
         if visual_kind:
             appearance=self._property_group('Aparência e duração')
@@ -2593,11 +3167,18 @@ class MainWindow(QMainWindow):
                     templates.addItem(name)
                 templates.activated.connect(lambda index:self.apply_caption_preset(index) if index else None)
                 self._property_row('Estilo pronto',templates)
+                reveal=QComboBox()
+                for label,mode in (('Sem revelação','none'),('Por palavra','word'),('Por letra','letter')):
+                    reveal.addItem(label,mode)
+                reveal.setCurrentIndex(max(0,reveal.findData(c.caption_reveal)))
+                reveal.activated.connect(lambda index:self.change_prop('caption_reveal',reveal.itemData(index)))
+                self._property_row('Revelação da legenda',reveal)
+                if c.caption_reveal!='none':
+                    self._numeric_prop(c,'caption_reveal_seconds','Tempo de revelação (s)',.05,10.,step=.1)
 
         if audio_kind:
             audio=self._property_group('Áudio e limpeza')
             self._property_target_layout=audio.body_layout
-            self._numeric_prop(c,'volume','Volume do clipe (0–4)',0,4,step=.1)
             self._numeric_prop(c,'audio_fade_in','Fade de áudio entrada (s)',0,max(.1,c.duration),step=.1)
             self._numeric_prop(c,'audio_fade_out','Fade de áudio saída (s)',0,max(.1,c.duration),step=.1)
             self._numeric_prop(c,'audio_highpass','Filtro passa-altas (Hz; 0 = desligado)',0,20000,integer=True)
@@ -2748,6 +3329,16 @@ class MainWindow(QMainWindow):
         if field=='background_color' and str(value) and not QColor(str(value)).isValid():
             self.statusBar().showMessage('Use uma cor de fundo hexadecimal válida ou deixe o campo vazio.')
             return
+        if field=='chroma_enabled' and bool(value):
+            from berofel.services.chroma_key import chroma_backend
+            backend=chroma_backend(c.chroma_color)
+            if not supports_filter(backend):
+                QMessageBox.information(self,'Chroma Key indisponível',
+                    f'O filtro FFmpeg “{backend}” não está presente no FFmpeg ativo. '
+                    'O projeto permanece sem alteração.')
+                self._update_properties();return
+        if field=='chroma_color' and (not QColor(str(value)).isValid() or len(str(value))!=7):
+            self.statusBar().showMessage('Escolha uma cor hexadecimal #RRGGBB.');return
         if field=='speed':
             self.set_speed(c.id,value);return
         if field=='preserve_pitch':
@@ -2772,10 +3363,296 @@ class MainWindow(QMainWindow):
         elif field=='timeline_start':
             self.snapshot()
             self.project.move_clip(c.id,c.track_id,value)
+        elif field=='chroma_color' and c.chroma_region and c.chroma_region_method=='edges':
+            self.snapshot()
+            c.chroma_color=value
+            c.chroma_region_method='color_edges'
         else:
             if getattr(c,field)==value:return
             self.snapshot();setattr(c,field,value)
         self.refresh([c.id])
+
+    def _choose_chroma_color(self,clip_id):
+        clip=self.project.clip(clip_id)
+        if not clip:return
+        color=QColorDialog.getColor(QColor(clip.chroma_color),self,'Cor a remover')
+        if color.isValid():self.change_prop('chroma_color',color.name().upper())
+
+    def _reset_chroma_tuning(self,clip_id):
+        clip=self.project.clip(clip_id)
+        if clip and self.project.track_is_editable(clip.track_id):
+            self.snapshot()
+            clip.chroma_similarity=.12
+            clip.chroma_softness=.03
+            clip.chroma_spill=0.
+            clip.chroma_shadows=True
+            clip.chroma_edge_level=30
+            self.refresh([clip_id])
+
+    def _choose_chroma_fill(self,clip_id):
+        clip=self.project.clip(clip_id)
+        if not clip or not self.project.track_is_editable(clip.track_id):
+            return
+        images=' '.join('*'+suffix for suffix in sorted(LibraryDock.IMAGE))
+        videos=' '.join('*'+suffix for suffix in sorted(LibraryDock.VIDEO))
+        source,_=QFileDialog.getOpenFileName(self,'Imagem ou vídeo para o Chroma Key',
+                                            clip.chroma_fill_source,
+                                            f'Imagens e vídeos ({images} {videos})')
+        if source:
+            self._set_chroma_fill(clip_id,source)
+
+    def link_selected_chroma_fill(self):
+        from berofel.services.chroma_key import chroma_backend
+        try:
+            host,fill=self.project.chroma_timeline_pair(self.selected_ids)
+            if not supports_filter(chroma_backend(host.chroma_color)):
+                raise ValueError('O filtro desta cor não está disponível no FFmpeg.')
+            if not Path(fill.source).is_file():
+                raise ValueError('O arquivo do bloco de preenchimento não foi encontrado.')
+        except ValueError as exc:
+            self.statusBar().showMessage(str(exc),7500)
+            return
+        self.snapshot()
+        host.chroma_enabled=True
+        host.chroma_fill_clip_id=fill.id
+        host.chroma_fill_source=host.chroma_fill_kind=''
+        host.chroma_fill_anchor=host.start+(fill.timeline_start-host.timeline_start)*host.speed
+        self._select_chroma_fill(host,fill)
+        self.statusBar().showMessage('Bloco vinculado. Ajuste o enquadramento pelas alças da prévia.',7500)
+
+    def _select_chroma_fill(self,host,fill):
+        self.side_tabs.setCurrentWidget(self.props_scroll)
+        self.refresh([fill.id])
+        group=next((item for item in self.props_scroll.findChildren(InspectorGroup)
+                    if item.toggle.text().endswith('Movimento e velocidade')),None)
+        if group:
+            group.toggle.setChecked(True)
+        lead,_,duration=host.chroma_fill_span(fill)
+        start=host.timeline_start+lead
+        if duration>0 and not start<=self.timeline.view.cursor_time<start+duration:
+            self.seek_to(start+min(duration/2,.5/self.project.fps))
+
+    def _set_chroma_fill(self,clip_id,source):
+        clip=self.project.clip(clip_id)
+        if (not clip or clip.kind not in ('image','video') or
+                not self.project.track_is_editable(clip.track_id)):
+            return
+        kind=''
+        if source:
+            from berofel.services.chroma_key import chroma_backend
+            path=Path(source)
+            if not path.is_file():
+                QMessageBox.warning(self,'Preencher o Chroma Key','O arquivo escolhido não foi encontrado.')
+                return
+            if not supports_filter(chroma_backend(clip.chroma_color)):
+                QMessageBox.warning(self,'Preencher o Chroma Key','O filtro de cor não está disponível no FFmpeg.')
+                return
+            source=str(path.resolve())
+            kind='image' if path.suffix.casefold() in LibraryDock.IMAGE else 'video'
+            duration,has_video,_=media_info(source)
+            if not has_video or (kind=='video' and (not math.isfinite(duration) or duration<=0)):
+                QMessageBox.warning(self,'Preencher o Chroma Key',
+                                    'Escolha uma imagem válida ou um vídeo com duração conhecida.')
+                return
+        self.snapshot()
+        clip.chroma_fill_clip_id=''
+        clip.chroma_fill_source=source
+        clip.chroma_fill_kind=kind
+        clip.chroma_fill_anchor=clip.start
+        if source:
+            clip.chroma_enabled=True
+            if source not in self.project.media:
+                self.project.media.append(source)
+        self.refresh([clip_id])
+
+    def _start_chroma_sample(self,clip_id):
+        clip=self.project.clip(clip_id)
+        if (not clip or clip.kind not in ('video','image') or
+                not self.project.track_is_editable(clip.track_id)):
+            QMessageBox.information(self,'Conta-gotas','Selecione um clipe de vídeo ou imagem em uma faixa editável.')
+            return
+        cursor=self.timeline.view.cursor_time
+        at=(cursor if clip.timeline_start<=cursor<clip.timeline_end
+            else clip.timeline_start+min(.1,clip.duration/2))
+        def arm_sample():
+            self._chroma_area_target=None
+            self._chroma_tracking_request=None
+            self.preview_image.region_mode=False
+            self.preview_image.color_sample_mode=True
+            self.preview_image.setCursor(Qt.CursorShape.CrossCursor)
+            self._chroma_sample_clip_id=clip_id
+            self.statusBar().showMessage('Clique na cor a remover no quadro isolado.')
+        self._show_chroma_source(clip,at,arm_sample)
+
+    def _show_chroma_source(self,clip,at,callback,*,raw=False):
+        if not raw:
+            isolated=copy.deepcopy(self.project)
+            source=isolated.clip(clip.id)
+            source.chroma_enabled=False
+            source.brightness=0.
+            source.contrast=source.saturation=1.
+            isolated.clips=[source]
+        output=str(Path(tempfile.gettempdir())/
+            f'bfs_chroma_sample_{id(self)}_{new_id()}.png')
+        self._preview_files.append(output)
+        self.stop_playback()
+        self._frame_debounce.stop()
+        token=self._preview_token
+        def render(progress,control=None,stage=None):
+            if stage:stage('FFmpeg · quadro isolado do Chroma Key')
+            if raw:render_source_frame(clip,at,output,control=control)
+            else:render_frame(isolated,at,output,control=control)
+            return output
+        def ready(path):
+            if token==self._preview_token and self.project.clip(clip.id) is clip:
+                self.preview_stack.setCurrentWidget(self.preview_image)
+                self.preview_image.load(path)
+                callback()
+        self._ui_task(render,ready,label='Quadro isolado do Chroma Key')
+
+    def _start_chroma_region(self,clip_id):
+        clip=self.project.clip(clip_id)
+        if not clip or clip.kind not in ('video','image') or not self.project.track_is_editable(clip.track_id):
+            return
+        cursor=self.timeline.view.cursor_time
+        at=cursor if clip.timeline_start<=cursor<clip.timeline_end else clip.timeline_start
+        self.seek_to(at)
+        def arm_area():
+            self._chroma_area_target=clip.id
+            self._chroma_tracking_request=None
+            self.preview_image.color_sample_mode=False
+            self.preview_image.region_mode=True
+            self.preview_image.setFocus()
+            self.preview_image.setCursor(Qt.CursorShape.CrossCursor)
+            self.statusBar().showMessage(
+                'Contorne a área com um retângulo, deixando espaço de fundo ao redor do assunto. Esc cancela.')
+        self._show_chroma_source(clip,at,arm_area,raw=True)
+
+    def _accept_chroma_region(self,area):
+        target=getattr(self,'_chroma_area_target',None)
+        if target is None:
+            self._track_chroma_region(area)
+            return
+        self._chroma_area_target=None
+        clip=self.project.clip(target)
+        if not clip or self.selected_ids!=[target] or not self.project.track_is_editable(clip.track_id):
+            return
+        from berofel.services.chroma_key import supports_contour, validate_region
+        region=validate_region(area)
+        self.snapshot()
+        if not clip.chroma_enabled:
+            clip.chroma_region_method='edges' if supports_contour(supports_filter) else 'color'
+        clip.chroma_enabled=True
+        clip.chroma_region=list(region)
+        self.refresh([clip.id])
+        self.statusBar().showMessage('A máscara do Chroma Key está limitada à área marcada.')
+
+    def _accept_chroma_sample(self,color):
+        clip_id=getattr(self,'_chroma_sample_clip_id',None)
+        self._chroma_sample_clip_id=None
+        self.preview_image.unsetCursor()
+        clip=self.project.clip(clip_id) if clip_id else None
+        if clip and self.project.track_is_editable(clip.track_id):
+            from berofel.services.chroma_key import chroma_backend
+            if not supports_filter(chroma_backend(color)):
+                self.statusBar().showMessage('O filtro para essa cor não está disponível no FFmpeg.')
+                self.render_current_frame()
+                return
+            self.snapshot()
+            clip.chroma_color=str(color)
+            if clip.chroma_region and clip.chroma_region_method=='edges':
+                clip.chroma_region_method='color_edges'
+            clip.chroma_enabled=True
+            self.refresh([clip.id])
+            self.statusBar().showMessage(f'Cor amostrada no clipe selecionado: {color}')
+        self.render_current_frame()
+
+    def _choose_chroma_tracking(self,base_id):
+        base=self.project.clip(base_id)
+        if not base or not base.chroma_enabled:
+            return
+        track_order={track.id:index for index,track in enumerate(self.project.tracks)}
+        overlays=[clip for clip in self.project.clips if clip.kind in ('video','image') and
+                  track_order[clip.track_id]>track_order[base.track_id] and
+                  not self.project.track(clip.track_id).hidden and
+                  self.project.track_is_editable(clip.track_id) and
+                  min(base.timeline_end,clip.timeline_end)-max(base.timeline_start,clip.timeline_start)>=.4]
+        if not overlays:
+            QMessageBox.information(self,'Vincular vídeo',
+                'Posicione o vídeo a inserir numa camada abaixo do Chroma Key, com os dois clipes sobrepostos no tempo.')
+            return
+        labels=[f'{index+1}. {clip.title or Path(clip.source).name} · {self.project.track(clip.track_id).name}'
+                for index,clip in enumerate(overlays)]
+        label,accepted=QInputDialog.getItem(self,'Vincular vídeo','Vídeo que aparece através do recorte',
+                                           labels,0,False)
+        if not accepted:
+            return
+        overlay=overlays[labels.index(label)]
+        first=max(base.timeline_start,overlay.timeline_start)
+        stop=min(base.timeline_end,overlay.timeline_end)
+        cursor=self.timeline.view.cursor_time
+        start=cursor if first<=cursor<stop-.4 else first
+        fields=('pos_x','pos_y','scale')
+        local_start,local_end=start-overlay.timeline_start,stop-overlay.timeline_start
+        if any(local_start<=key['t']<local_end for field in fields for key in overlay.keyframes.get(field,())):
+            if QMessageBox.question(self,'Substituir movimento no trecho',
+                    'O rastreamento substituirá a posição e a escala animadas neste intervalo. Continuar?'
+                    )!=QMessageBox.StandardButton.Yes:
+                return
+        self.seek_to(start)
+        revision=project_edit_fingerprint(self.project)
+        def arm_tracking():
+            self._chroma_area_target=None
+            self._chroma_tracking_request=(base.id,overlay.id,start,stop,revision)
+            self.preview_image.color_sample_mode=False
+            self.preview_image.region_mode=True
+            self.preview_image.setFocus()
+            self.preview_image.setCursor(Qt.CursorShape.CrossCursor)
+            self.statusBar().showMessage('Arraste um retângulo ao redor da tela, com folga para o movimento. Esc cancela.')
+        self._show_chroma_source(base,start,arm_tracking)
+
+    def _cancel_chroma_tracking(self):
+        self._chroma_area_target=None
+        self._chroma_tracking_request=None
+        self.render_current_frame()
+
+    def _track_chroma_region(self,area):
+        request=getattr(self,'_chroma_tracking_request',None)
+        self._chroma_tracking_request=None
+        if not request:
+            return
+        base_id,overlay_id,start,stop,revision=request
+        if project_edit_fingerprint(self.project)!=revision:
+            self.statusBar().showMessage('O projeto mudou. Marque novamente a área a acompanhar.')
+            self.render_current_frame()
+            return
+        from berofel.services.chroma_tracking import track_screen
+        working=copy.deepcopy(self.project)
+        base,overlay=working.clip(base_id),working.clip(overlay_id)
+        def worker(progress,control=None,stage=None):
+            if stage:stage('Acompanhando a área colorida')
+            return track_screen(working,base,overlay,area,start,stop,control=control,progress=progress)
+        def ready(keys):
+            if project_edit_fingerprint(self.project)!=revision:
+                self.statusBar().showMessage('O projeto mudou. O movimento calculado ficou sem aplicação.')
+                return
+            target=self.project.clip(overlay_id)
+            local_start,local_end=start-target.timeline_start,stop-target.timeline_start
+            self.snapshot()
+            for field,points in keys.items():
+                others={point['t']:point for point in target.keyframes.get(field,[])
+                        if not local_start-1e-6<=point['t']<local_end}
+                boundaries=([max(0.,local_start-.001)] if local_start>1e-5 else [])
+                if local_end<target.duration-1e-5:
+                    boundaries.append(local_end)
+                for boundary in boundaries:
+                    if not any(abs(t-boundary)<1e-5 for t in others):
+                        others[boundary]=dict(t=boundary,value=value_at(target,field,boundary),easing='linear')
+                target.keyframes[field]=sorted([*others.values(),*points],key=lambda point:point['t'])
+            self.refresh([target.id])
+            self.statusBar().showMessage('Posição e escala vinculadas por keyframes. Ctrl+Z desfaz.')
+        self.render_current_frame()
+        self._task(worker,ready,label='Rastrear tela · Chroma Key')
 
     def begin_voice_eq_edit(self,clip_id):
         clip=self.project.clip(clip_id)
@@ -2992,13 +3869,7 @@ class MainWindow(QMainWindow):
         if not self.project.track_is_editable(c.track_id):
             self.statusBar().showMessage('Corte cancelado: a camada selecionada está bloqueada.')
             return
-        self.snapshot()
-        changed=self.project.split_at_timeline(linked,at)
-        if not changed:
-            self.history.pop()
-            self.statusBar().showMessage('Nenhum clipe editável cruza este ponto de corte.')
-            return
-        self.refresh()
+        self._split_and_select_right(linked,at)
 
     def split_at_cursor(self):
         if not self.selected_ids:
@@ -3023,15 +3894,25 @@ class MainWindow(QMainWindow):
         if not ids:
             self.statusBar().showMessage('Corte cancelado: desbloqueie as faixas dos clipes selecionados e vinculados.')
             return
+        if self._split_and_select_right(ids,t) and blocked_groups:
+            self.statusBar().showMessage('Grupos em camadas bloqueadas foram preservados; os outros clipes foram divididos.')
+
+    def _split_and_select_right(self,ids,at):
+        originals={clip.id:clip for clip in self.project.clips if clip.id in ids}
+        existing={clip.id for clip in self.project.clips}
         self.snapshot()
-        changed=self.project.split_at_timeline(ids,t)
+        changed=self.project.split_at_timeline(ids,at)
         if not changed:
             self.history.pop()
             self.statusBar().showMessage('Nenhum clipe pôde ser dividido nesse ponto.')
-            return
-        self.refresh()
-        if blocked_groups:
-            self.statusBar().showMessage('Grupos em camadas bloqueadas foram preservados; os outros clipes foram divididos.')
+            return False
+        selected_sources={(originals[key].director_source_id or key,originals[key].track_id)
+                          for key in changed}
+        right=[clip.id for clip in self.project.clips if clip.id not in existing and
+               (clip.director_source_id,clip.track_id) in selected_sources and abs(clip.timeline_start-at)<1e-6]
+        self._autosave()
+        self.refresh(right)
+        return True
 
     def ripple_delete_selected(self):
         if not self.selected_ids:return
@@ -3179,6 +4060,66 @@ class MainWindow(QMainWindow):
             self.refresh(self.selected_ids)
         else:self.history.pop()
 
+    def choose_gap_layer(self):
+        tracks=[track for track in self.project.tracks if any(
+            clip.track_id==track.id for clip in self.project.clips)]
+        if not tracks:
+            self.statusBar().showMessage('Não há clipes para compactar.')
+            return
+        labels=[f'{index+1}. {track.name}' for index,track in enumerate(tracks)]
+        start=next((index for index,track in enumerate(tracks) if track.id==self.active_track_id),0)
+        label,accepted=QInputDialog.getItem(self,'Fechar lacunas','Camada',
+                                          labels,start,False)
+        if accepted:
+            self._close_gaps_in_layer(tracks[labels.index(label)].id)
+
+    def _close_gaps_in_layer(self,track_id):
+        ids={clip.id for clip in self.project.clips if clip.track_id==track_id}
+        self._apply_close_gaps(ids,primary_track_id=track_id)
+
+    def close_selected_gaps(self):
+        ids=set(self.selected_ids)
+        if len(ids)<2:
+            chosen=self.project.clip(self.selected_ids[0]) if self.selected_ids else None
+            track_id=chosen.track_id if chosen else self.active_track_id
+            return self._close_gaps_in_layer(track_id)
+        self._apply_close_gaps(ids)
+
+    def _apply_close_gaps(self,ids,*,primary_track_id=None):
+        before=self._copy_edit_state(self.history[-1] if self.history else None)
+        result=self.project.close_gaps(ids,primary_track_id=primary_track_id)
+        if result['blocked'] or not result['moved']:
+            self.statusBar().showMessage('Nenhuma lacuna fechada; a seleção tem obstáculos, bloqueios ou não contém lacunas.')
+            return
+        self.history.append(before)
+        self.history=self.history[-80:]
+        self.future.clear()
+        self.refresh(self.selected_ids)
+        self.statusBar().showMessage(f'{result["seconds"]:.2f}s de lacunas fechadas em {result["moved"]} clipe(s). Ctrl+Z desfaz.')
+
+    def apply_volume_many(self,ids,value):
+        before=len(self.history);self.snapshot()
+        changed=self.project.set_volume_many(set(ids),value)
+        if not changed:
+            if len(self.history)>before:self.history.pop()
+            return
+        self.refresh(changed)
+        self.statusBar().showMessage(f'Volume aplicado a {len(changed)} clipe(s) com áudio; keyframes preservados. Ctrl+Z desfaz.')
+
+    def apply_speed_many(self,ids,value,reflow=False):
+        if value is None:
+            self.statusBar().showMessage('Escolha uma velocidade antes de aplicar.');return
+        before=len(self.history);self.snapshot()
+        try:changed=self.project.set_speed_many(set(ids),float(value),reflow=bool(reflow))
+        except ValueError as exc:
+            if len(self.history)>before:self.history.pop()
+            QMessageBox.information(self,'Velocidade em lote',str(exc));return
+        if not changed:
+            if len(self.history)>before:self.history.pop()
+            return
+        self.refresh(changed)
+        self.statusBar().showMessage(f'Velocidade absoluta {float(value):g}× aplicada a {len(changed)} clipe(s). Ctrl+Z desfaz.')
+
     def separate_audio(self):
         if len(self.selected_ids)!=1:
             QMessageBox.information(self,'Separar áudio','Selecione um vídeo por vez.');return
@@ -3231,7 +4172,7 @@ class MainWindow(QMainWindow):
             if not successors:
                 QMessageBox.information(self,'Dissolvência','Não há próximo bloco nessa camada.');return
             candidates=[first,successors[0]]
-        labels={'dissolve':'Dissolvência','slide':'Deslizar da direita','zoom':'Zoom suave'}
+        labels=TRANSITION_STYLES
         if preset in labels:
             style=str(preset);kind=labels[style]
         else:
@@ -3249,6 +4190,27 @@ class MainWindow(QMainWindow):
                 'de áudio vinculadas para manter a transição sincronizada.');return
         self.refresh([c.id for c in candidates[:2]])
         self.statusBar().showMessage(f'{kind} de {duration:.2f}s entre blocos (com crossfade de áudio).')
+
+    def _drop_transition(self,style,track_id,position,owner_id=''):
+        owner=self.project.clip(owner_id) if owner_id else None
+        suggested=owner.placed_transition.get('duration',.4) if owner else .4
+        duration,accepted=QInputDialog.getDouble(self,'Posicionar transição',
+            f'{TRANSITION_STYLES[style]} · duração em segundos',suggested,.05,10.,2)
+        if not accepted:
+            return
+        working=copy.deepcopy(self.project)
+        fps=max(1,self.project.fps)
+        position=round(position*fps)/fps
+        try:
+            selected=place_transition(working,track_id,position,duration,style,
+                owner_id=owner_id,snap=min(.4,10/self.timeline.view.pps))
+        except ValueError as exc:
+            self.statusBar().showMessage(str(exc),7000)
+            return
+        self.snapshot()
+        self.project=working
+        self.refresh([selected])
+        self.statusBar().showMessage('Transição aplicada. Arraste a faixa laranja para mover ou ajustar a duração.')
 
     def set_speed(self,clip_id,value):
         if value is None:return
@@ -3433,7 +4395,7 @@ class MainWindow(QMainWindow):
             requested=(clip_id,) if clip_id else ()
         c=self.project.clip(clip_id)
         if not c:return
-        multi_actions={'copy','group','ungroup','ripple','slip','transition'}
+        multi_actions={'copy','group','ungroup','ripple','slip','transition','close_gaps','chroma_link'}
         selected=[cid for cid in requested if self.project.clip(cid)]
         self.selected_ids=(selected if action in multi_actions and clip_id in selected
                             else [clip_id])
@@ -3448,6 +4410,8 @@ class MainWindow(QMainWindow):
         elif action=='paste':self.paste_clips()
         elif action=='group':self.group_selected()
         elif action=='ungroup':self.ungroup_selected()
+        elif action=='chroma_link':self.link_selected_chroma_fill()
+        elif action=='close_gaps':self.close_selected_gaps()
         elif action=='separate_audio':self.separate_audio()
         elif action.startswith('speed'):
             self.set_speed(clip_id,float(action[5:]))
@@ -3473,15 +4437,23 @@ class MainWindow(QMainWindow):
         else:c.pos_x+=dx;c.pos_y+=dy
         self.refresh([c.id])
 
-    def zoom_in_preview(self,factor):
+    def zoom_in_preview(self,factor,dx=0,dy=0):
         if len(self.selected_ids)!=1:return
         c=self.project.clip(self.selected_ids[0])
         if not c or c.kind not in ('video','image','text') or not self.project.track_is_editable(c.track_id):return
         self.snapshot()
         t=self.timeline.view.cursor_time-c.timeline_start
-        if self._auto_key and c.keyframes.get('scale') and 0<=t<=c.duration:
-            put_keyframe(c,'scale',t,max(.05,min(3.,value_at(c,'scale',t)*factor)))
-        else:c.scale=max(.05,min(3.,c.scale*factor))
+        for field,amount in [('scale',factor), *([('pos_x',dx),('pos_y',dy)] if dx or dy else [])]:
+            def transformed(value):
+                return max(.05,min(3.,value*amount)) if field=='scale' else value+amount
+            points=c.keyframes.get(field)
+            if self._auto_key and points and 0<=t<=c.duration:
+                put_keyframe(c,field,t,transformed(value_at(c,field,t)))
+            else:
+                setattr(c,field,transformed(getattr(c,field)))
+                if points:
+                    for point in points:
+                        point['value']=transformed(point['value'])
         self.refresh([c.id])
 
     def nudge_playhead(self,seconds):
@@ -3513,6 +4485,12 @@ class MainWindow(QMainWindow):
         self._render_seq += 1
         self._playback_snapshot = None
         self._preview_next_pending = False
+        preparation=getattr(self,'_play_prepare_task',None)
+        if preparation is not None:
+            preparation.control.cancel()
+            self._play_prepare_task=None
+        if hasattr(self,'preview_image'):
+            self.preview_image.caption_background=None
         if hasattr(self,'live'):
             self.live.stop(wait_for_cleanup=wait_for_cleanup)
         if hasattr(self,'player'):
@@ -3520,9 +4498,12 @@ class MainWindow(QMainWindow):
         if hasattr(self,'play_button'):
             self.transport.set_playing(False)
 
-    def seek_to(self,t):
+    def seek_to(self,t,*,allow_beyond=False):
         self.stop_playback()
-        t=max(0.,min(float(t),self.project.duration))
+        self._frame_debounce.stop()
+        t=max(0.,float(t))
+        if not allow_beyond:
+            t=min(t,self.project.duration)
         self.timeline.set_cursor(t)
         self._load_keyframe_curve_at_cursor()
         self.transport.set_time(t,self.project.duration,self.project.fps)
@@ -3530,7 +4511,7 @@ class MainWindow(QMainWindow):
         if len(self.selected_ids)==1:
             clip=self.project.clip(self.selected_ids[0])
             if clip:self.preview_image.set_selection(clip,self.project.width,self.project.height,t-clip.timeline_start)
-        if self.project.clips:
+        if self.project.clips and t<=self.project.duration:
             self._frame_debounce.start()
 
     def _render_static_on_seek(self):
@@ -3538,6 +4519,42 @@ class MainWindow(QMainWindow):
         if self._closing or not self.project.clips or self.live.active:
             return
         self.render_current_frame()
+
+    def _prepare_caption_background(self):
+        clip=self.preview_image.selection
+        if clip is None or clip.kind!='text':
+            return
+        if self.live.active:
+            self.stop_playback()
+        self._frame_debounce.stop()
+        revision=self._render_seq
+        at=self.timeline.view.cursor_time
+        key=(revision,clip.id,at)
+        if getattr(self,'_caption_background_pending',None)==key:
+            return
+        self._caption_background_pending=key
+        project=copy.deepcopy(self.project)
+        # Keep the timeline extent even when the selected caption is its last clip.
+        hidden=project.clip(clip.id)
+        hidden.text=''
+        hidden.opacity=0.
+        hidden.keyframes.pop('opacity',None)
+        def render(progress,control=None):
+            from PySide6.QtGui import QImage
+            with tempfile.TemporaryDirectory(prefix='bfs_caption_drag_') as folder:
+                output=Path(folder)/'background.png'
+                render_frame(project,at,str(output),control=control)
+                return QImage(str(output))
+        def ready(image):
+            if (self._render_seq==revision and self.preview_image.selection is clip and
+                    self.timeline.view.cursor_time==at and not self.live.active and not image.isNull()):
+                self.preview_image.caption_background=QPixmap.fromImage(image)
+                self.preview_image.update()
+        task=self._ui_task(render,ready,label='Prévia da legenda')
+        def finished():
+            if self._caption_background_pending==key:
+                self._caption_background_pending=None
+        task.signals.finished.connect(finished)
 
     def toggle_play(self):
         if self.live.active:
@@ -3554,6 +4571,9 @@ class MainWindow(QMainWindow):
             self.timeline.set_cursor(0.)
         self.stop_playback()
         self._frame_debounce.stop()
+        static_task=getattr(self,'_static_preview_task',None)
+        if static_task is not None:
+            static_task.control.cancel()
         token=self._preview_token
         snapshot=copy.deepcopy(self.project)
         (width,fps)=self.preview_quality.currentData()
@@ -3568,7 +4588,7 @@ class MainWindow(QMainWindow):
             if control:control.checkpoint()
             tmp=tempfile.TemporaryDirectory(prefix='bfs_preview_')
             try:
-                cmd=prepare_commands(snapshot,position,tmp.name,preview_width=width,fps=fps,
+                cmd=prepare_commands(snapshot,position,tmp.name,preview_width=width,fps=fps,window=8.,
                                      voice_control_clip_id=voice_control_clip_id)
                 if control:control.checkpoint()
                 return (token,cmd,tmp)
@@ -3585,7 +4605,12 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 tmp.cleanup()
                 self._live_error(str(exc))
-        self._ui_task(prepare,ready,label='Preparar prévia')
+        task=self._ui_task(prepare,ready,label='Preparar prévia',priority=1)
+        self._play_prepare_task=task
+        def clear_preparation():
+            if self._play_prepare_task is task:
+                self._play_prepare_task=None
+        task.signals.finished.connect(clear_preparation)
 
     def _prepare_next_preview_window(self, position: float):
         """Pré-carrega o próximo trecho sem ocupar a fila das IAs.
@@ -3610,10 +4635,10 @@ class MainWindow(QMainWindow):
                 raise
         def ready(result):
             commands,tmp=result
-            self._preview_next_pending=False
             if token!=self._preview_token or not self.live.active:
                 tmp.cleanup()
                 return
+            self._preview_next_pending=False
             self.live.prefetch(commands,tmp)
         task=Task(prepare)
         self.workers.add(task)
@@ -3689,7 +4714,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage('Reproduzindo MP4 composto (reserva).')
         self._task(fn,ready,label='Prévia MP4 · renderização')
 
-    def _ui_task(self,fn,on_success,*args,label='Prévia interativa'):
+    def _ui_task(self,fn,on_success,*args,label='Prévia interativa',priority=0):
         """Ações de usuário/visualização não disputam a vaga das IAs.
 
         Só os modelos do Batata Quente e exportações pesadas são serializados;
@@ -3705,10 +4730,10 @@ class MainWindow(QMainWindow):
         task.signals.error.connect(failure)
         task.signals.cancelled.connect(lambda:self.transport.set_playing(False))
         task.signals.finished.connect(lambda:self.workers.discard(task))
-        QThreadPool.globalInstance().start(task)
+        QThreadPool.globalInstance().start(task,priority)
         return task
 
-    def _task(self,fn,on_success,*args,label='Processamento'):
+    def _task(self,fn,on_success,*args,label='Processamento',finish_before_success=False):
         # Todas as tarefas demoradas compartilham UMA vaga. Não inicia uma
         # segunda IA/exportação antes de finalizar a atual (Batata Quente).
         if self.active_task is not None:
@@ -3727,12 +4752,17 @@ class MainWindow(QMainWindow):
         def success(result):
             if self.active_task is task:
                 self.active_task=None
+            # Some result callbacks open a modal review dialog. The measured
+            # analysis ends when the worker returns, not when the user closes it.
+            if finish_before_success:
+                self.process_panel.finish('concluido')
             try:
                 on_success(result)
             except Exception as exc:
                 error(f'{type(exc).__name__}: {exc}')
                 return
-            self.process_panel.finish('concluido')
+            if not finish_before_success:
+                self.process_panel.finish('concluido')
 
         def error(message):
             if self.active_task is task:
@@ -3769,7 +4799,7 @@ class MainWindow(QMainWindow):
         QThreadPool.globalInstance().start(task)
         return task
 
-    def render_current_frame(self):
+    def render_current_frame(self, *, checkerboard=False):
         if not self.project.clips:
             QMessageBox.information(self,'Quadro final','Adicione elementos na timeline primeiro.');return
         self.stop_playback();self.preview_stack.setCurrentWidget(self.preview_image)
@@ -3782,7 +4812,7 @@ class MainWindow(QMainWindow):
         def fn(progress,control=None,stage=None):
             if stage:stage('FFmpeg · renderizando quadro da timeline')
             if progress:progress(0,1)
-            render_frame(project,at,output,control=control)
+            render_frame(project,at,output,control=control,checkerboard=checkerboard)
             if progress:progress(1,1)
             return seq,output
         def ready(result):
@@ -3790,8 +4820,15 @@ class MainWindow(QMainWindow):
             if token==self._render_seq and not self.live.active:
                 self.preview_image.load(path)
                 self.preview_stack.setCurrentWidget(self.preview_image)
-                self.statusBar().showMessage('Quadro composto com a ordem real de todas as camadas.')
-        self._ui_task(fn,ready,label='Quadro final · FFmpeg')
+                self.statusBar().showMessage(
+                    'O quadriculado indica transparência sem camada atrás.'
+                    if checkerboard else 'Quadro composto com a ordem real de todas as camadas.')
+        task=self._ui_task(fn,ready,label='Quadro final · FFmpeg')
+        self._static_preview_task=task
+        def clear_static_task():
+            if self._static_preview_task is task:
+                self._static_preview_task=None
+        task.signals.finished.connect(clear_static_task)
 
     def open_clipper(self):
         """Open a non-modal ranking tool that reuses only saved transcripts."""
@@ -3810,26 +4847,32 @@ class MainWindow(QMainWindow):
                 'Selecione blocos de áudio/vídeo ou escolha um alcance na aba Ações IA.')
             self.open_actions()
             return
-        usable=[];missing=[]
-        for clip in selected:
-            if words_in_clip(self.project,clip):usable.append(clip)
-            else:missing.append(clip.title or clip.id[:8])
+        # Transcript is optional: the Clip Engine can still rank measured
+        # audio/thumbnail events without claiming semantic understanding.
+        # Keep every selected media clip in scope and let the service use saved
+        # Parakeet words where available; never launch ASR from this tool.
+        usable=[clip for clip in selected if clip.kind in ('audio','video')]
         if not usable:
-            QMessageBox.information(self,'Transcrição necessária',
-                'O Clipador reutiliza as palavras já salvas e não inicia uma retranscrição. '
-                'Marque “Transcrever · somente ASR local” na aba Ações IA para estes blocos e tente novamente.')
-            self.open_actions()
+            QMessageBox.information(self,'Mídia incompatível',
+                'Selecione ao menos um bloco de áudio ou vídeo. O Clipador não inicia uma transcrição.')
             return
+        missing_clips=[clip for clip in usable
+                       if not words_in_clip(self.project,clip)]
+        missing=[clip.title or clip.id[:8] for clip in missing_clips]
         source_paths={str(Path(clip.source).resolve()) for clip in usable}
         words=[dict(word) for word in self.project.transcripts
             if str(Path(word.get('source','')).resolve()) in source_paths]
         originals=copy.deepcopy({target.original_id:self.project.clip(target.original_id)
                                  for target in targets})
         dialog=ClipperDialog(self)
+        dialog.set_thumbnail_provider(self.timeline.view.visual_cache)
         dialog._clipper_context={'clips':copy.deepcopy(usable),'targets':copy.deepcopy(targets),
-            'originals':originals,'words':words,'missing':missing}
+            'originals':originals,'words':words,'missing':missing,
+            'missing_clip_ids':[clip.id for clip in missing_clips]}
         dialog.analyze_requested.connect(
             lambda options,dlg=dialog:self._run_clipper(dlg,options))
+        dialog.transcribe_requested.connect(
+            lambda dlg=dialog:self._transcribe_clipper_missing(dlg))
         dialog.cancel_requested.connect(lambda dlg=dialog:self._cancel_clipper(dlg))
         dialog.preview_requested.connect(self.preview_clipper_candidate)
         dialog.insert_requested.connect(
@@ -3840,7 +4883,79 @@ class MainWindow(QMainWindow):
         dialog.show()
         dialog.raise_()
         if missing:
-            dialog.status.setText('Alguns blocos sem transcrição foram ignorados: '+', '.join(missing[:5])+'.')
+            dialog.set_missing_transcripts(missing)
+            dialog.status.setText('Sem transcrição em parte do alcance. Você pode analisar pelos sinais '
+                'disponíveis agora ou solicitar a transcrição Parakeet somente desses blocos.')
+
+    def _transcribe_clipper_missing(self,dialog):
+        """Run the editor's cached Parakeet pipeline only for clips with no saved words."""
+        context=getattr(dialog,'_clipper_context',None)
+        if not context:return
+        if self._ai_busy or self.active_task is not None:
+            QMessageBox.information(dialog,'Clipador Inteligente',
+                'Aguarde a tarefa em andamento antes de transcrever os blocos faltantes.')
+            return
+        missing_ids=set(context.get('missing_clip_ids',()))
+        clips=[clip for clip in context['clips'] if clip.id in missing_ids]
+        if not clips:
+            dialog.set_missing_transcripts([])
+            dialog.status.setText('Todos os blocos deste alcance já possuem transcrição salva.')
+            return
+        if not scope_is_still_valid(self.project,context['originals'],context['targets']):
+            QMessageBox.warning(dialog,'Alcance alterado',
+                'O projeto mudou desde que este Clipador foi aberto. Feche e abra a ferramenta novamente.')
+            return
+        options=self._ai_options()
+        captured=copy.deepcopy({target.original_id:self.project.clip(target.original_id)
+                                for target in context['targets']})
+        dialog.set_busy(True)
+        dialog.status.setText(
+            f'Parakeet TDT v3 ONNX INT8/CPU: transcrevendo {len(clips)} bloco(s) sem texto salvo. '
+            'O resultado será guardado no projeto e no cache existente.')
+
+        def worker(progress,control=None,stage=None):
+            return run_analysis(clips,options=options,progress=progress,
+                control=control,stage=stage,mode='transcribe',known_words={})
+
+        def ready(data):
+            self._clipper_task=None
+            if self._closing or not dialog:return
+            if not scope_is_still_valid(self.project,captured,context['targets']):
+                dialog.set_busy(False)
+                QMessageBox.warning(dialog,'Alcance alterado',
+                    'A mídia mudou durante a transcrição. O resultado permanece no cache; reabra o Clipador para atualizar os tempos.')
+                return
+            reports=data.get('reports',[])
+            if reports:
+                self.snapshot()
+                merge_reports(self.project,reports)
+                record_coverage(self.project,reports,
+                    transcript_model_identity(options),options.language)
+                self.refresh([clip.id for clip in clips])
+                self._autosave()
+            source_paths={str(Path(clip.source).resolve()) for clip in context['clips']}
+            context['words']=[dict(word) for word in self.project.transcripts
+                if str(Path(word.get('source','')).resolve()) in source_paths]
+            remaining=[clip for clip in context['clips'] if not words_in_clip(self.project,clip)]
+            context['missing_clip_ids']=[clip.id for clip in remaining]
+            context['missing']=[clip.title or clip.id[:8] for clip in remaining]
+            dialog.set_missing_transcripts(context['missing'])
+            dialog.set_busy(False)
+            dialog.status.setText(
+                f'Transcrição Parakeet concluída: {len(reports)} bloco(s) processado(s), '
+                f'{len(context["missing"])} ainda sem palavras. Clique em “Analisar com configurações” '
+                'para atualizar os candidatos; transcrição e timestamps serão reutilizados.')
+
+        task=self._task(worker,ready,label='Clipador · Parakeet TDT v3 ONNX INT8/CPU')
+        if task is None:
+            dialog.set_busy(False)
+            return
+        self._clipper_task=task
+        task.signals.cancelled.connect(lambda dlg=dialog:dlg.set_busy(False))
+        task.signals.error.connect(lambda _message,dlg=dialog:dlg.set_busy(False))
+        task.signals.finished.connect(
+            lambda current=task:setattr(self,'_clipper_task',None)
+            if self._clipper_task is current else None)
 
     def _run_clipper(self,dialog,options):
         context=getattr(dialog,'_clipper_context',None)
@@ -3857,7 +4972,9 @@ class MainWindow(QMainWindow):
         dialog.set_busy(True)
         def worker(progress,control=None,stage=None):
             return analyze_clip_candidates(selected,words,options,control=control,
-                                           progress=progress,stage=stage)
+                                           progress=progress,stage=stage,
+                                           waveform_provider=self.timeline.view.visual_cache,
+                                           visual_provider=self.timeline.view.visual_cache)
         def ready(result):
             self._clipper_task=None
             if self._closing or not dialog:return
@@ -3868,9 +4985,9 @@ class MainWindow(QMainWindow):
                 return
             dialog.set_results(result)
             if context['missing']:
-                dialog.status.setText(dialog.status.text()+' Blocos sem transcrição ignorados: '+
-                    ', '.join(context['missing'][:5])+'.')
-        task=self._task(worker,ready,label='Clipador Inteligente · PCM e transcrição')
+                dialog.status.setText(dialog.status.text()+' Blocos sem transcrição foram avaliados '
+                    'somente pelos sinais disponíveis, sem nova transcrição.')
+        task=self._task(worker,ready,label='Clipador Inteligente · sinais locais')
         if task is None:
             dialog.set_busy(False)
             return
@@ -3950,7 +5067,10 @@ class MainWindow(QMainWindow):
             source_time=float(event.get('start_ms',0))/1000.
             if source_time<clip.start or source_time>clip.end:continue
             at=clip.timeline_start+(source_time-clip.start)/clip.speed
-            label=f"Clipador · energia +{float(event.get('rise_db',0)):.1f} dB"
+            if event.get('kind')=='cached_thumbnail_change':
+                label='Clipador · mudança visual em miniatura'
+            else:
+                label=f"Clipador · energia +{float(event.get('rise_db',0)):.1f} dB"
             key=(round(at,2),label)
             if key in seen:continue
             seen.add(key)
@@ -3970,7 +5090,247 @@ class MainWindow(QMainWindow):
     def _ai_options(self, **values):
         return AIOptions(**values)
 
-    def execute_automatic_cleanup(self, actions):
+    def _open_duration_preview(self):
+        if not self.project.clips:
+            QMessageBox.information(self,'Duração-alvo','Adicione áudio ou vídeo à timeline.')
+            return
+        dialog=QDialog(self)
+        dialog.setWindowTitle('Duração-alvo')
+        layout=QVBoxLayout(dialog)
+        layout.addWidget(QLabel('Duração desejada'))
+        seconds=QDoubleSpinBox()
+        seconds.setDecimals(2)
+        seconds.setRange(.1,86400.)
+        seconds.setSuffix(' s')
+        seconds.setValue(max(.1,self.project.duration*.75))
+        layout.addWidget(seconds)
+        use_lsa=QCheckBox('Usar LSA na relevância das falas')
+        use_lsa.setChecked(True)
+        use_lsa.setToolTip('Desmarque para comparar a estimativa apenas com a evidência lexical e contextual.')
+        layout.addWidget(use_lsa)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec()==QDialog.DialogCode.Accepted:
+            actions={'context',*self.actions_panel.checked_actions()}
+            self.execute_automatic_cleanup(actions,target_seconds=seconds.value(),
+                                           include_pauses='silence' in actions,
+                                           lsa_rank=6 if use_lsa.isChecked() else 0)
+
+    def director_phrase_from_file(self,dialog,phrase_field,path=None):
+        from berofel.services.voice_reference_transcription import transcribe_voice_reference
+        if path is None:
+            path,_=QFileDialog.getOpenFileName(dialog,'Áudio de exemplo',filter=MEDIA_FILTER)
+        if path:
+            return self._task(transcribe_voice_reference,
+                       lambda result:phrase_field.setText(result.get('text',''))
+                       if dialog.isVisible() else None,path,label='Diretor · Parakeet')
+
+    def _director_source(self):
+        clips=[self.project.clip(key) for key in self.selected_ids]
+        clips=[clip for clip in clips if clip and clip.kind in ('audio','video')]
+        if len(clips)!=1:
+            self.director_panel.info.setText('Selecione um bloco de áudio ou vídeo.')
+            return None
+        return clips[0]
+
+    def review_director_manual(self,preset_id,record):
+        from dataclasses import replace
+        from berofel.services.bce.voice_director import Anchor,propose_manual
+        from berofel.services.director_timeline import clip_scope,preset_from_record
+        clip=self._director_source()
+        if clip is None:return
+        try:
+            scope=clip_scope(clip)
+            preset=preset_from_record(preset_id,record,clip.track_id,tracks=self.project.tracks)
+            proposal=propose_manual(preset,Anchor(clip.id,clip.track_id,scope,
+                                    clip.director_source_id or clip.id),scope,
+                                    project_edit_fingerprint(self.project),new_id())
+            at=self.timeline.view.cursor_time
+            if not clip.timeline_start<=at<clip.timeline_end:
+                at=clip.timeline_start
+            self._review_manual_director(preset,replace(proposal,scope=scope),clip,at)
+        except (OSError,ValueError) as exc:
+            QMessageBox.warning(self,'Diretor por Voz',str(exc))
+
+    def _drop_director_preset(self,preset_id,track_id,at):
+        from dataclasses import replace
+        from berofel.services.bce.visual_events import Span
+        from berofel.services.bce.voice_director import Anchor,propose_manual
+        from berofel.services.director_timeline import TIMELINE_ANCHOR,clip_scope,preset_from_record
+        record=self.director_panel.records.get(preset_id)
+        if not record:return
+        try:
+            preset=preset_from_record(preset_id,record,track_id,tracks=self.project.tracks)
+            length=max((action.clip_template['offset']+
+                        (action.clip_template['end']-action.clip_template['start'])/
+                        action.clip_template['speed'] for action in preset.actions
+                        if action.clip_template),default=3.)
+            hits=[clip for clip in self.project.clips if clip.track_id==track_id
+                  and clip.kind in ('video','audio') and clip.timeline_start<=at<clip.timeline_end]
+            if len(hits)>1:
+                raise ValueError('Há mais de um bloco de origem nesse ponto.')
+            if hits:
+                clip=hits[0]
+                scope=clip_scope(clip)
+                begin=round((clip.start+(at-clip.timeline_start)*clip.speed)*1000)
+                interval=Span(begin,min(scope.end_ms,begin+round(length*clip.speed*1000)))
+                anchor=Anchor(clip.id,track_id,scope,clip.director_source_id or clip.id)
+            else:
+                begin=round(at*1000)
+                interval=Span(begin,begin+round(length*1000))
+                scope=Span(0, max(interval.end_ms,round(self.project.duration*1000)))
+                anchor=Anchor(TIMELINE_ANCHOR,track_id,scope)
+            proposal=propose_manual(preset,anchor,interval,project_edit_fingerprint(self.project),new_id())
+            self._review_manual_director(preset,replace(proposal,scope=scope),hits[0] if hits else None,at)
+        except (ValueError,OSError) as exc:
+            QMessageBox.warning(self,'Diretor por Voz',str(exc))
+
+    def _review_manual_director(self,preset,proposal,clip,at):
+        from berofel.services.director_timeline import attach_junction_choices,manual_scene_proposal
+        present=lambda item:self._review_director_proposals((item,))
+        if preset.anchor=='juncao':
+            present(attach_junction_choices(self.project,proposal,position=at))
+        elif preset.anchor=='cena_atual' and clip is not None:
+            clip=copy.deepcopy(clip)
+            source_at=clip.start+(at-clip.timeline_start)*clip.speed
+            def worker(progress,control=None):
+                return manual_scene_proposal(clip,preset,proposal,source_at,
+                                             control.checkpoint if control else lambda:None)
+            self._task(worker,present,label='Diretor · localizar cena atual',finish_before_success=True)
+        else:
+            present(proposal)
+
+    def detect_director_commands(self,records):
+        from berofel.services.ai_pipeline import run_analysis
+        from berofel.services.director_timeline import (
+            attach_junction_choices,preset_from_record,previous_director_context,voice_proposals)
+        clip=self._director_source()
+        if clip is None:return
+        clip=copy.deepcopy(clip)
+        revision=project_edit_fingerprint(self.project)
+        opts=self._ai_options(enable_qwen=False)
+        presets=[]
+        unavailable=[]
+        for key,record in records.items():
+            try:
+                presets.append(preset_from_record(key,record,clip.track_id,tracks=self.project.tracks))
+            except ValueError as exc:
+                unavailable.append(f"{record.get('name',key)} · {exc}")
+        if unavailable:
+            QMessageBox.information(self,'Presets indisponíveis nesta sequência','\n'.join(unavailable))
+        if not presets:
+            return
+        model=transcript_model_identity(opts)
+        known=has_coverage(self.project,clip,model,opts.language)
+        cached=words_in_clip(self.project,clip) if known else None
+        lookback=max((preset.lookback_ms for preset in presets
+                      if preset.anchor in ('anterior','cena_atual')),default=0)
+        scope,previous_words=previous_director_context(clip,self.project.clips,
+            lambda previous:words_in_clip(self.project,previous)
+            if has_coverage(self.project,previous,model,opts.language) else (),lookback)
+        def worker(progress,control=None,stage=None):
+            check=control.checkpoint if control else lambda:None
+            words=cached
+            speech=()
+            if words is None:
+                reports=run_analysis([clip],options=opts,mode='transcribe',
+                        progress=progress,control=control,stage=stage)['reports']
+                report=next((item for item in reports if item['clip_id']==clip.id),{})
+                words=report.get('words',[])
+                speech=report.get('speech',())
+            elif any(preset.end_on_dialogue for preset in presets):
+                reports=run_analysis([clip],options=opts,mode='silence',
+                        progress=progress,control=control,stage=stage)['reports']
+                speech=next((item.get('speech',[]) for item in reports if item['clip_id']==clip.id),[])
+            return (voice_proposals(clip,presets,words,revision,speech=speech,check=check,
+                                    lookback_scope=scope,previous_words=previous_words),
+                    (*previous_words,*words))
+        def ready(result):
+            proposals,words=result
+            if project_edit_fingerprint(self.project)!=revision:
+                self.director_panel.info.setText('A timeline mudou. Detecte os comandos novamente.')
+                return
+            proposals=tuple(attach_junction_choices(self.project,item) for item in proposals)
+            self._review_director_proposals(proposals,recognized_words=words)
+        self._task(worker,ready,
+                   label='Diretor · reconhecer comandos',
+                   finish_before_success=True)
+
+    def _review_director_proposals(self,proposals,*,recognized_words=(),preserve_pending=False):
+        from dataclasses import replace
+        from berofel.services.bce.voice_director import Occurrence,occurrence_records
+        from berofel.services.director_timeline import (
+            apply_occurrences,director_preview_position,reconcile_director)
+        revision=project_edit_fingerprint(self.project)
+        if any(proposal.revision!=revision for proposal in proposals):
+            self.director_panel.info.setText('A timeline mudou. Detecte os comandos novamente.')
+            return
+        occurrences,proposals=reconcile_director(self.project,proposals,preserve_pending=preserve_pending)
+        previously_applied={}
+        fresh={item.id:item for item in proposals}
+        pending=[item for item in occurrences if item.state=='em_revisao' and item.proposal.id in fresh]
+        for item in occurrences:
+            old=item.proposal
+            current=fresh.get(old.id)
+            remaining=tuple(action for action in old.actions if action.id not in item.approved_actions)
+            if item.state in ('aplicado','ajustado') and current and remaining:
+                previously_applied[old.id]=item
+                pending.append(Occurrence(replace(old,anchor=current.anchor,revision=revision,
+                                                  actions=remaining)))
+        if not pending:
+            self.director_panel.info.setText('Nenhuma nova ocorrência para revisar.')
+            return
+        try:
+            def review(chosen):
+                def preview(source):
+                    try:
+                        at=director_preview_position(self.project,chosen.proposal,source)
+                    except ValueError as exc:
+                        self.statusBar().showMessage(str(exc))
+                        return
+                    self.seek_to(at,allow_beyond=True)
+                return review_occurrence(self,chosen,preview,
+                    lock_interval=chosen.proposal.id in previously_applied,
+                    preview_junction=lambda junction:self.seek_to(junction.frame/self.project.fps,
+                                                                 allow_beyond=True))
+
+            decisions=review_occurrences(self,pending,review)
+            if not decisions:return
+            accepted={}
+            accumulated={}
+            for decided in decisions:
+                key=decided.proposal.id
+                prior=previously_applied.get(key)
+                if prior and decided.state=='descartado':
+                    decided=replace(prior,proposal=replace(prior.proposal,
+                        actions=tuple(action for action in prior.proposal.actions
+                                      if action.id in prior.approved_actions)))
+                elif prior:
+                    decided=replace(decided,protection=prior.protection,
+                        proposal=replace(decided.proposal,actions=prior.proposal.actions))
+                    accumulated[key]=prior.approved_actions
+                accepted[key]=decided
+            batch=tuple(accepted.get(item.proposal.id,item) for item in occurrences)
+            if revision!=project_edit_fingerprint(self.project):
+                raise ValueError('A timeline mudou. Abra a revisão novamente.')
+            if not any(item.state=='aprovado' for item in accepted.values()):
+                updated=copy.deepcopy(self.project)
+                updated.voice_director=occurrence_records(batch)
+            else:
+                updated=apply_occurrences(self.project,batch,accumulated=accumulated,
+                                          recognized_words=recognized_words)
+            self.snapshot()
+            self.project=updated
+            self.refresh(self.selected_ids)
+            self.side_tabs.setCurrentWidget(self.director_panel)
+            self.director_panel.info.setText('Revisão registrada no projeto. Ctrl+Z para desfazer.')
+        except (ValueError,OSError) as exc:
+            QMessageBox.warning(self,'Diretor por Voz',str(exc))
+
+    def execute_automatic_cleanup(self, actions, *, target_seconds=None,include_pauses=None,lsa_rank=6,
+                                  direct_apply=False):
         """Limpeza local: Silero/ASR somente quando selecionados, depois regras Python."""
         if self._ai_busy or self.active_task is not None:
             QMessageBox.information(self,'Limpeza automática',
@@ -3979,34 +5339,127 @@ class MainWindow(QMainWindow):
         names=set(actions)
         if not names.intersection({'silence','fillers','context'}):
             return
-        options=EditOptions(remove_silences='silence' in names,
+        options=EditOptions(remove_silences='silence' in names or
+                            target_seconds is not None and include_pauses is not False,
                             remove_fillers='fillers' in names,
-                            analyze_context='context' in names)
+                            analyze_context='context' in names,
+                            context_intensity=self.actions_panel.context_intensity.currentData())
         try:
             selected,targets=self.actions_panel.selection()
         except ValueError as exc:
             QMessageBox.information(self,'Preparar limpeza',str(exc));self.open_actions();return
+        locked_scope_blocks=0
+        if direct_apply and target_seconds is None:
+            editable_ids={target.original_id for target in targets
+                          if self.project.can_edit_linked_av(target.original_id)}
+            locked_scope_blocks=len(targets)-len(editable_ids)
+            selected=[clip for clip in selected if clip.id in editable_ids]
+            targets=[target for target in targets if target.original_id in editable_ids]
         if not targets:
-            QMessageBox.information(self,'Alcance','Escolha blocos de áudio/vídeo para analisar.')
+            QMessageBox.information(self,'Alcance','Escolha blocos editáveis de áudio ou vídeo para analisar.')
             self.open_actions();return
         originals=copy.deepcopy({t.original_id:self.project.clip(t.original_id) for t in targets})
         opts=self._ai_options(enable_qwen=False)
         known={c.id:words_in_clip(self.project,c) for c in selected
                if has_coverage(self.project,c,transcript_model_identity(opts),opts.language)}
+        context_neighbors={}
+        from berofel.services.director_timeline import protection_for_clips
+        director_pins=protection_for_clips(self.project,selected)
+        context_revision=project_edit_fingerprint(self.project)
+        if options.analyze_context:
+            from berofel.services.context_groups import continuous_context
+            model_id=transcript_model_identity(opts)
+            context_neighbors=continuous_context(selected,copy.deepcopy(self.project.clips),
+                lambda clip:words_in_clip(self.project,clip)
+                if has_coverage(self.project,clip,model_id,opts.language) else ())
         count,seconds=scope_summary(targets)
+        sequence=copy.deepcopy(self.project) if target_seconds is not None else None
+        baseline=copy.deepcopy(self.project) if sequence is None and direct_apply else None
+        duration_settings=SilenceSettings(remove_silence=options.remove_silences,
+            timelapse_enabled=self.actions_panel.timelapse_enabled())
         self.statusBar().showMessage(f'Limpeza local: {count} bloco(s), {format_timecode(seconds)}.')
 
         def worker(progress,control=None,stage=None):
-            return analyze_automatic_cleanup(selected,options,known_words=known,
-                progress=progress,control=control,stage=stage,ai_options=opts)
+            plan=analyze_automatic_cleanup(selected,options,known_words=known,
+                progress=progress,control=control,stage=stage,ai_options=opts,
+                context_neighbors=context_neighbors,director_pins=director_pins,
+                sequence_duration=sequence is not None)
+            if baseline is not None:
+                from berofel.services.automatic_cleanup_apply import apply_automatic_cleanup_plan
+                working=copy.deepcopy(baseline)
+                if options.remove_fillers or options.analyze_context:
+                    merge_reports(working,plan.reports)
+                    if plan.stats.get('transcription_calls'):
+                        record_coverage(working,plan.reports,transcript_model_identity(opts),opts.language)
+                if stage:stage('Aplicando limpeza à timeline')
+                remapped,choices,metrics=apply_automatic_cleanup_plan(
+                    baseline,working,targets,plan,duration_settings,control)
+                metrics['locked_scope_blocks']=locked_scope_blocks
+                return working,remapped,choices,metrics,plan.metrics
+            return plan
+
+        def apply_direct(result):
+            if self.project!=baseline:
+                self.statusBar().showMessage('A timeline mudou durante a limpeza. Nenhuma edição foi aplicada.')
+                return
+            updated,remapped,choices,metrics,analysis_metrics=result
+            refresh_started=perf_counter()
+            if updated!=baseline:
+                self.snapshot()
+                self.project=updated
+                self._reveal_ai_edit_result(remapped,choices)
+            metrics['refresh_seconds']=perf_counter()-refresh_started
+            self._last_cleanup_metrics={**analysis_metrics,**metrics}
+            rejected=sum(metrics['rejected'].values())+metrics['locked_scope_blocks']
+            skipped=sum(metrics['speedups_skipped'].values())
+            skipped_reason=next(iter(metrics['speedups_skipped']), '')
+            self.statusBar().showMessage(
+                f"Limpeza concluída · {metrics['cuts']} corte(s) · {metrics['speedups']} aceleração(ões) · "
+                f"{metrics['before_seconds']:.2f} → {metrics['after_seconds']:.2f} s · "
+                f"{rejected} restrição(ões) · {skipped} aceleração(ões) ignorada(s). "
+                + (f'{skipped_reason} ' if skipped_reason else '')
+                + ('Ctrl+Z desfaz.' if updated!=baseline else 'Nenhuma alteração aplicada.'))
+
+        def prepare_duration(plan):
+            from berofel.services.sequence_duration import duration_review_units,plan_sequence_duration
+            if context_revision!=project_edit_fingerprint(self.project):
+                self.statusBar().showMessage('O projeto mudou durante a análise de duração.')
+                return
+            units=duration_review_units(plan)
+            by_target={target.original_id:target for target in targets}
+            review=[local_to_original_proposal(item.as_finding(originals[item.clip_id].title or 'Bloco'),
+                                               by_target[item.clip_id],originals[item.clip_id])
+                    for item in plan.candidates if item.id in units]
+            approved=()
+            if review:
+                dialog=SuggestionsDialog(review,'Falas que exigem revisão · duração-alvo',self,planning=True)
+                dialog.preview_requested.connect(self._preview_review_finding)
+                result=dialog.exec()
+                if result==QDialog.DialogCode.Rejected:
+                    return
+                if result==QDialog.DialogCode.Accepted:
+                    approved=tuple(item['candidate_id'] for item,box in zip(review,dialog.checks)
+                                   if box.isChecked())
+
+            def solve(progress,control=None):
+                return plan_sequence_duration(sequence,selected,plan,target_seconds,
+                    control.checkpoint if control else lambda:None,approved_ids=approved,
+                    silence_settings=duration_settings,lsa_rank=lsa_rank)
+
+            self._task(solve,ready,label='Calcular duração da sequência',finish_before_success=True)
 
         def ready(plan):
-            if not scope_is_still_valid(self.project,originals,targets):
+            if (not scope_is_still_valid(self.project,originals,targets) or
+                    context_revision is not None and context_revision!=project_edit_fingerprint(self.project) or
+                    sequence is not None and duration_settings.remove_silence and
+                    duration_settings.timelapse_enabled!=self.actions_panel.timelapse_enabled()):
                 QMessageBox.warning(self,'Alcance alterado',
                     'Os blocos mudaram durante a análise. Nenhum resultado foi aplicado; '
                     'os caches de Silero/ASR podem ser reutilizados ao executar novamente.')
                 return
             findings=[]
+            bce_guards=dict(plan.stats.get('bce_review',{}))
+            attached_guards=set()
             by_target={target.original_id:target for target in targets}
             for candidate in plan.candidates:
                 target=by_target.get(candidate.clip_id)
@@ -4014,8 +5467,47 @@ class MainWindow(QMainWindow):
                 if target is None or original is None:continue
                 proposal=local_to_original_proposal(
                     candidate.as_finding(original.title or 'Bloco'),target,original)
+                if sequence is not None and duration_settings.remove_silence:
+                    proposal['_duration_timelapse']=duration_settings.timelapse_enabled
+                if sequence is None and proposal.get('type') in ('silencio','speedup'):
+                    proposal=apply_policy_to_finding(proposal,duration_settings)
+                    if proposal is None:continue
                 if .03 <= proposal['b']-proposal['a'] <= original.end-original.start:
+                    guard=bce_guards.get(candidate.clip_id)
+                    if guard:
+                        proposal['_bce_current']=True
+                        if candidate.clip_id not in attached_guards:
+                            proposal['_bce_review']=guard
+                            attached_guards.add(candidate.clip_id)
+                        if candidate.id.startswith('bce:'):
+                            start,end=map(int,candidate.id.rsplit(':',2)[1:])
+                            for index,(left,right,editable) in enumerate(guard['units']):
+                                if editable and (start,end)==(left,right):
+                                    proposal['bce_unit']=index
+                                    break
+                        else:
+                            approved=plan.stats.get('duration_approved_units',{})
+                            if candidate.id in approved:
+                                proposal['bce_unit']=approved[candidate.id]
                     findings.append(proposal)
+            duration=plan.stats.get('duration_preview')
+            if duration:
+                status={'inviavel':'A duração-alvo não é alcançável com as proteções atuais.',
+                        'abaixo_da_meta':'A seleção inteira ficaria abaixo da duração desejada.',
+                        'sem_plano_util':'As opções atuais não produziram um resumo aplicável.'}
+                details=[status.get(duration['status'],'Estimativa com toda a seleção da prévia.')]
+                if duration.get('timelapse_savings_ms'):
+                    details.append(f"Time Lapse economizaria {duration['timelapse_savings_ms']/1000:.2f} s.")
+                if duration.get('filler_savings_ms'):
+                    details.append(f"Remover vícios economizaria {duration['filler_savings_ms']/1000:.2f} s.")
+                if duration['lsa_rank']:
+                    details.append(f"LSA usou {duration['lsa_rank']} componentes.")
+                QMessageBox.information(self,'Estimativa de duração',
+                    f"Original {duration['original_ms']/1000:.2f} s · "
+                    f"alvo {duration['target_ms']/1000:.2f} s\n"
+                    f"Estimativa {duration['estimated_ms']/1000:.2f} s · "
+                    f"piso protegido {duration['protected_minimum_ms']/1000:.2f} s\n"+
+                    '\n'.join(details))
             has_text=options.remove_fillers or options.analyze_context
             reports=plan.reports if has_text else []
             if reports or findings:
@@ -4047,7 +5539,9 @@ class MainWindow(QMainWindow):
 
         self._ai_busy=True
         self.actions_panel.busy(True)
-        task=self._task(worker,ready,label='Limpeza automática local')
+        callback=prepare_duration if sequence is not None else apply_direct if baseline is not None else ready
+        task=self._task(worker,callback,label='Limpeza automática local',
+                        finish_before_success=baseline is None)
         if task:
             def done():
                 self._ai_busy=False;self.actions_panel.busy(False)
@@ -4132,7 +5626,10 @@ class MainWindow(QMainWindow):
                 # Pular cortes (código 2) preserva transcrição e legendas.
             baseline=copy.deepcopy(self.project)
             def finish_edit(progress,control=None,stage=None):
+                from berofel.services.director_timeline import (reanchor_director_assets,
+                                                                 validate_director_protections)
                 working=copy.deepcopy(baseline)
+                validate_director_protections(working,approved)
                 approved_cuts=[f for f in approved if f.get('type')!='speedup']
                 approved_speedups=[f for f in approved if f.get('type')=='speedup']
                 locked_cut_groups=set()
@@ -4151,6 +5648,7 @@ class MainWindow(QMainWindow):
                 if control:control.checkpoint()
                 speed_result=apply_reviewed_speedups(
                     working,originals,new_targets,approved_speedups,control=control)
+                reanchor_director_assets(baseline,working)
                 if progress:progress(3,4)
                 if 'subtitles' in chosen:
                     if stage:stage('Legendas · sincronizando com os trechos sobreviventes')
@@ -4532,7 +6030,10 @@ class MainWindow(QMainWindow):
         if not findings:
             QMessageBox.information(self,title,'Nenhuma sugestao nos blocos analisados.');return
         self._pending_review_findings=copy.deepcopy(findings)
+        revision=project_edit_fingerprint(self.project)
         for finding in self._pending_review_findings:
+            if finding.get('_bce_current') or str(finding.get('candidate_id','')).startswith('bce:'):
+                finding['_review_project_digest']=revision
             clip=self.project.clip(str(finding.get('clip_id','')))
             if clip is None:
                 continue
@@ -4552,6 +6053,44 @@ class MainWindow(QMainWindow):
             return
         findings=self._pending_review_findings
         title=self._pending_review_title or 'Revisar sugestões'
+        # Sugestões automáticas podem sobreviver em autosave/projeto antigo.
+        # Reaplique a política vigente ao reabrir a revisão, antes de exibir ou
+        # executar qualquer speedup persistido com configurações anteriores.
+        if title.startswith('Revisar limpeza automática'):
+            settings=SilenceSettings(
+                # Essas sugestões só são persistidas pelo fluxo automático
+                # quando Remover silêncios foi solicitado. Revisões antigas
+                # sem metadados recebem a política conservadora atual (corte).
+                remove_silence=True,
+                timelapse_enabled=self.actions_panel.timelapse_enabled())
+            filtered=[];changed_policy=False;removed_policy=0;converted_policy=0
+            for finding in findings:
+                if str(finding.get('candidate_id','')).startswith('duration:'):
+                    filtered.append(finding);continue
+                if finding.get('type') not in ('silencio','speedup'):
+                    filtered.append(finding);continue
+                resolved=apply_policy_to_finding(finding,settings)
+                if resolved is None:
+                    removed_policy+=1;changed_policy=True;continue
+                if (resolved.get('type')!=finding.get('type') or
+                        resolved.get('speed')!=finding.get('speed')):
+                    changed_policy=True
+                    converted_policy+=1
+                filtered.append(resolved)
+            if changed_policy:
+                findings[:]=filtered
+                self.project.review_queue=copy.deepcopy(filtered)
+                self._autosave()
+                self.statusBar().showMessage(
+                    f'Política atual aplicada às sugestões automáticas pendentes; '
+                    f'{converted_policy} ação(ões) atualizada(s), {removed_policy} removida(s).')
+            if not findings:
+                self.project.review_queue=[];self.project.review_title=''
+                self._pending_review_findings=None;self._pending_review_title=''
+                QMessageBox.information(self,'Revisão automática',
+                    'As sugestões pendentes não se aplicam às opções atuais. '
+                    'Nenhuma edição foi executada.')
+                return
         dlg=SuggestionsDialog(findings,title,self)
         dlg.preview_requested.connect(self._preview_review_finding)
         result=dlg.exec()
@@ -4566,7 +6105,16 @@ class MainWindow(QMainWindow):
             return
         choices=dlg.accepted_findings()
         changed=[]
+        current_revision=project_edit_fingerprint(self.project)
         for finding in choices:
+            if ('_duration_timelapse' in finding and
+                    finding['_duration_timelapse']!=self.actions_panel.timelapse_enabled()):
+                changed.append('política Time Lapse alterada')
+                continue
+            if ((finding.get('_bce_current') or str(finding.get('candidate_id','')).startswith('bce:')) and
+                    finding.get('_review_project_digest')!=current_revision):
+                changed.append('projeto alterado desde a análise BCE')
+                continue
             anchor=finding.get('_review_anchor')
             clip=self.project.clip(str(finding.get('clip_id','')))
             track=self.project.track(clip.track_id) if clip else None
@@ -4593,11 +6141,39 @@ class MainWindow(QMainWindow):
                 'Há sugestões sobrepostas selecionadas no mesmo bloco. Nenhum corte foi aplicado. '
                 'Desmarque uma das sugestões conflitantes e aplique novamente.')
             return
-        self._pending_review_findings=None
-        self._pending_review_title=''
-        self.project.review_queue=[]
-        self.project.review_title=''
-        if not choices:return
+        if not choices:
+            self.project.review_queue=copy.deepcopy(findings)
+            self.project.review_title=title
+            self._autosave()
+            self.statusBar().showMessage('Marque pelo menos uma sugestão para aplicar.')
+            return
+        from berofel.services.director_timeline import validate_director_protections
+        words_by_clip={}
+
+        def cached_words(clip):
+            if clip.id not in words_by_clip:
+                words_by_clip[clip.id]=words_in_clip(self.project,clip)
+            return words_by_clip[clip.id]
+
+        def validate(batch):
+            checked=frame_checked_context_choices(self.project,batch,cached_words)
+            validate_bce_choices(self.project,checked,findings)
+            validate_director_protections(self.project,checked)
+            return checked
+
+        choices,blocked=validated_review_subset(choices,validate)
+        for finding,reason in blocked:
+            finding['_review_block_reason']=reason
+            finding['checked']=False
+        self.project.review_queue=copy.deepcopy(findings)
+        self.project.review_title=title
+        if not choices:
+            self._autosave()
+            QMessageBox.warning(self,'Nenhuma edição aprovada',
+                blocked[0][1]+' As sugestões ficaram pendentes para revisão.')
+            return
+        remaining=[finding for finding,_ in blocked]
+        self._autosave()
         chosen_ids=list(dict.fromkeys(str(item['clip_id']) for item in choices))
         originals={clip_id:copy.deepcopy(self.project.clip(clip_id))
                    for clip_id in chosen_ids if self.project.clip(clip_id)}
@@ -4606,17 +6182,27 @@ class MainWindow(QMainWindow):
                  for clip in originals.values()]
         cuts=[item for item in choices if item.get('type')!='speedup']
         speedups=[item for item in choices if item.get('type')=='speedup']
+        duration_edits=all(str(item.get('candidate_id','')).startswith('duration:') for item in choices)
         # Executa cortes não destrutivos numa cópia, permitindo cancelar antes
         # de confirmar. O projeto original não é alterado durante a tarefa.
         baseline=copy.deepcopy(self.project)
         def apply(progress,control=None,stage=None):
+            from berofel.services.director_timeline import reanchor_director_assets
             working=copy.deepcopy(baseline)
             if stage:stage('Aplicando cortes e acelerações aprovados')
             if progress:progress(0,3)
+            if duration_edits:
+                from berofel.services.sequence_duration import apply_sequence_edits
+                ids,result=apply_sequence_edits(working,choices,control)
+                reanchor_director_assets(baseline,working)
+                remapped=[ScopeTarget(c.id,c.start,c.end,c.timeline_start,c.timeline_end,c.track_id)
+                          for c in working.clips if c.id in ids]
+                return working,remapped,result
             remapped=apply_reviewed_cuts(working,targets,cuts,control=control)
             if progress:progress(1,3)
             speed_result=apply_reviewed_speedups(
                 working,originals,remapped,speedups,control=control)
+            reanchor_director_assets(baseline,working)
             if progress:progress(2,3)
             return working,remapped,speed_result
         def ready(output):
@@ -4627,13 +6213,21 @@ class MainWindow(QMainWindow):
                 return
             self.snapshot()
             self.project=updated
+            self.project.review_queue=copy.deepcopy(remaining)
+            self.project.review_title=title if remaining else ''
+            self._restore_pending_review()
             self._reveal_ai_edit_result(remapped,choices)
+            pending=(f' {len(remaining)} sugestão(ões) bloqueada(s); veja o motivo em Revisar.'
+                     if remaining else '')
+            if duration_edits:
+                self.statusBar().showMessage(f'Duração final {updated.duration:.2f} s. Ctrl+Z desfaz.'+pending)
+                return
             saved=sum(entry['saved_seconds'] for entry in speed_result['applied'])
             self.statusBar().showMessage(
                 f'{len(cuts)} corte(s), {len(speed_result["applied"])} aceleração(ões) '
                 f'aplicados; {saved:.1f}s economizados. Ctrl+Z desfaz.'+
                 (f' {len(speed_result["skipped"])} aceleração(ões) ignoradas com segurança.'
-                 if speed_result['skipped'] else ''))
+                if speed_result['skipped'] else '')+pending)
         self._task(apply,ready,label=f'Aplicar {len(choices)} edições revisadas')
 
     def export_video(self):
@@ -4664,9 +6258,18 @@ class MainWindow(QMainWindow):
                    label='Exportar WAV · PCM 24-bit')
 
     def _save_at(self,path):
+        previous=recovery_file(self.project.path,self._recovery_id)
         try:
+            if not self._recovery_pool.waitForDone(4000):
+                raise OSError('A cópia automática ainda está sendo gravada. Tente salvar novamente.')
+            self._recovery_serial+=1
             with self._project_io_lock:
                 self.project.save(path)
+                self._remember_recovery_origin()
+                self._recovery_state=copy.deepcopy(self.project)
+                for item in {previous,recovery_file(self.project.path,self._recovery_id)}:
+                    try:delete_recovery(item)
+                    except OSError:pass
             self.statusBar().showMessage('Projeto salvo: '+path)
             return True
         except Exception as ex:
@@ -4682,71 +6285,191 @@ class MainWindow(QMainWindow):
 
     def open_project(self):
         path,_=QFileDialog.getOpenFileName(self,'Abrir projeto','','Projeto JSON (*.json)')
-        if path:
-            try:
-                backup,recovered_project=newer_autosave_project(path)
-                recover=False
-                if backup:
-                    choice=QMessageBox.question(self,'Recuperar projeto',
-                        'Existe uma recuperação automática mais recente. Deseja recuperar esse estado?',
-                        QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No|QMessageBox.StandardButton.Cancel,
-                        QMessageBox.StandardButton.Yes)
-                    if choice==QMessageBox.StandardButton.Cancel:return
-                    recover=choice==QMessageBox.StandardButton.Yes
-                self.stop_playback()
-                self.project=(recovered_project if recover and recovered_project is not None
-                              else load_project(path))
-                self._pending_review_findings=copy.deepcopy(self.project.review_queue) or None
-                self._pending_review_title=self.project.review_title
-                self.header.set_stage('analyze' if self.project.media or self.project.clips else 'import')
-                self.history.clear();self.future.clear()
-                self.selected_ids=[]
-                self.active_track_id=self.project.tracks[0].id
-                self.active_clip_id=None
-                self.preview_image.pixmap=None
-                self.refresh([])
-                self.narration_panel.multivoice_panel.restore_project_scripts(
-                    self.project.narration_scripts, self.project.path)
-                if recover:self.statusBar().showMessage('Recuperação automática carregada; o arquivo original permanece preservado.')
-            except Exception as ex:
-                QMessageBox.warning(self,'Abrir',str(ex))
+        if not path:
+            return
+        try:
+            if not self._flush_project_recovery():
+                return
+            backup,recovered=newer_autosave_project(path)
+            central=recovery_file(path,self._recovery_id)
+            entry=next((item for item in recovery_entries() if item[1]==central and
+                        (backup is None or item[0]>backup.stat().st_mtime_ns)),None)
+            if entry:
+                _,file,info=entry
+                try:
+                    central_project=load_recovery(file,info)
+                except (OSError,ValueError,TypeError,KeyError):
+                    entry=None
+                else:
+                    backup,recovered=file,central_project
+            if backup:
+                choice=QMessageBox.question(self,'Recuperar projeto',
+                    'Existe uma recuperação automática. Deseja recuperar esse estado?',
+                    QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No|QMessageBox.StandardButton.Cancel)
+                if choice==QMessageBox.StandardButton.Cancel:
+                    return
+                if choice==QMessageBox.StandardButton.Yes:
+                    self._activate_loaded_project(recovered,backup.stem if entry else None,bool(entry))
+                    return
+            self._activate_loaded_project(load_project(path),checkpointed=True)
+        except (OSError,ValueError,TypeError,KeyError) as exc:
+            QMessageBox.warning(self,'Abrir',str(exc))
 
     def new_project(self):
         if self.project.clips and QMessageBox.question(self,'Novo projeto',
-                 'Criar um novo projeto? Salve o atual se quiser preserva-lo.')!=QMessageBox.StandardButton.Yes:
+                 'Criar um novo projeto? A edição atual ficará em Recuperações de projeto.'
+                 )!=QMessageBox.StandardButton.Yes:
             return
-        self.stop_playback();self.project=Project()
-        self._pending_review_findings=None;self._pending_review_title=''
-        self.header.set_stage('import')
-        self.history.clear();self.future.clear();self.selected_ids=[]
-        self.active_track_id=self.project.tracks[0].id;self.active_clip_id=None
-        self.preview_image.pixmap=None;self.refresh([])
+        if self._flush_project_recovery():
+            self._activate_loaded_project(Project())
+
+    def _activate_loaded_project(self,project,recovery_id=None,checkpointed=False):
+        self.stop_playback()
+        self.project=project
+        self._recovery_id=recovery_id or uuid4().hex
+        self._recovery_state=copy.deepcopy(project) if checkpointed else None
+        self._remember_recovery_origin()
+        self._restore_pending_review()
+        self.header.set_stage('analyze' if project.media or project.clips else 'import')
+        self.history.clear();self.future.clear()
+        self.selected_ids=[]
+        self.active_track_id=project.tracks[0].id
+        self.active_clip_id=None
+        self.preview_image.pixmap=None
+        self.refresh([])
+        self.narration_panel.multivoice_panel.restore_project_scripts(project.narration_scripts,project.path)
+
+    def offer_project_recovery(self):
+        entries=recovery_entries()
+        if entries and not (self.project.clips or self.project.media or self.project.path):
+            name=entries[0][2].get('name','Projeto')
+            if QMessageBox.question(self,'Recuperar última edição',
+                    f'Recuperar a cópia mais recente de “{name}”?\\n'
+                    'As outras cópias ficam em Projeto → Recuperações de projeto.'
+                    )==QMessageBox.StandardButton.Yes:
+                self._open_recovery_entry(entries[0])
+
+    def _open_recovery_entry(self,entry):
+        _,file,info=entry
+        try:
+            if not self._flush_project_recovery():
+                return
+            self._activate_loaded_project(load_recovery(file,info),file.stem,True)
+            self.statusBar().showMessage('Edição recuperada. Salve o projeto para guardar a versão definitiva.')
+        except (OSError,ValueError,TypeError) as exc:
+            QMessageBox.warning(self,'Recuperar projeto',str(exc))
+
+    def manage_project_recovery(self):
+        if not self._flush_project_recovery():
+            return
+        entries=recovery_entries()
+        if not entries:
+            QMessageBox.information(self,'Recuperações de projeto','Nenhuma cópia automática disponível.')
+            return
+        from datetime import datetime
+        labels=[f'{index+1}. {info.get("name","Projeto")} · '
+                f'{datetime.fromtimestamp(stamp/1e9):%d/%m/%Y %H:%M} · '
+                f'{format_timecode(info.get("duration",0.))}'
+                for index,(stamp,_,info) in enumerate(entries)]
+        label,chosen=QInputDialog.getItem(self,'Recuperações de projeto','Cópia automática',labels,0,False)
+        if not chosen:
+            return
+        entry=entries[labels.index(label)]
+        prompt=QMessageBox(self)
+        prompt.setWindowTitle('Recuperações de projeto')
+        prompt.setText(label)
+        restore=prompt.addButton('Recuperar',QMessageBox.ButtonRole.AcceptRole)
+        remove=prompt.addButton('Excluir cópia automática',QMessageBox.ButtonRole.DestructiveRole)
+        prompt.addButton(QMessageBox.StandardButton.Cancel)
+        prompt.exec()
+        if prompt.clickedButton()==restore:
+            self._open_recovery_entry(entry)
+        elif prompt.clickedButton()==remove and QMessageBox.question(self,'Excluir recuperação',
+                'Excluir esta cópia automática? A mídia e o arquivo original serão preservados.',
+                QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)==QMessageBox.StandardButton.Yes:
+            try:delete_recovery(entry[1])
+            except (OSError,ValueError) as exc:
+                QMessageBox.warning(self,'Excluir recuperação',str(exc))
+
+    def _request_recovery(self):
+        timer=getattr(self,'_recovery_debounce',None)
+        if timer is not None and not self._closing and not timer.isActive():
+            timer.start(650)
+
+    def _remember_recovery_origin(self):
+        path=self.project.path
+        try:stamp=Path(path).stat().st_mtime_ns if path else None
+        except OSError:stamp=None
+        self._recovery_origin=(path,stamp)
+
+    def _recovery_job(self):
+        if (self.project==self._recovery_state or
+                not (self.project.path or self.project.clips or self.project.media or
+                     self.project.markers or self.project.narration_scripts or self.history or
+                     self._recovery_state is not None)):
+            return None
+        if self._recovery_origin[0]!=self.project.path:
+            self._remember_recovery_origin()
+        path,stamp=self._recovery_origin
+        previous=self._recovery_state or (self.history[-1] if self.history else None)
+        return self._copy_edit_state(previous),path,stamp,self._project_io_lock,recovery_file(path,self._recovery_id)
+
+    def _flush_project_recovery(self):
+        self._recovery_debounce.stop()
+        self.timeline.view.cancel_drag()
+        if not self._recovery_pool.waitForDone(4000):
+            self.statusBar().showMessage('A recuperação automática ainda está sendo gravada.')
+            return False
+        self._recovery_serial+=1
+        try:
+            job=self._recovery_job()
+            if job and write_autosave_snapshot(*job):
+                self._recovery_state=job[0]
+            return True
+        except OSError as exc:
+            self.statusBar().showMessage(f'Falha ao guardar recuperação: {exc}')
+            return False
 
     def _autosave(self):
-        if not self.project.path or self._autosave_task is not None:
+        if self._closing or self._autosave_task is not None or self.timeline.view._drag is not None:
             return
         try:
-            with self._project_io_lock:
-                actual_path=self.project.path
-                expected_mtime_ns=Path(actual_path).stat().st_mtime_ns
-                snapshot=copy.deepcopy(self.project)
-        except Exception as ex:
-            self.statusBar().showMessage(f'Autosave não iniciado: {ex}')
+            job=self._recovery_job()
+        except OSError as exc:
+            self.statusBar().showMessage(f'Autosave não iniciado: {exc}')
             return
-        task=Task(write_autosave_snapshot,snapshot,actual_path,expected_mtime_ns,
-                  self._project_io_lock)
+        if job is None:
+            return
+        session=self._recovery_id
+        serial=self._recovery_serial
+        task=Task(write_autosave_snapshot,*job)
         self._autosave_task=task
-        self.workers.add(task)
+        def saved(destination):
+            if (destination is not None and session==self._recovery_id and serial==self._recovery_serial and
+                    self.project.path==job[1] and destination.is_file()):
+                self._recovery_state=job[0]
+        task.signals.success.connect(saved)
         task.signals.error.connect(
             lambda message:self.statusBar().showMessage('Falha no autosave: '+message))
+
         def finished():
-            self.workers.discard(task)
             if self._autosave_task is task:
                 self._autosave_task=None
+                if self.project!=job[0]:
+                    self._request_recovery()
+
         task.signals.finished.connect(finished)
-        QThreadPool.globalInstance().start(task)
+        self._recovery_pool.start(task)
 
     def closeEvent(self,event):
+        if not self._flush_project_recovery() and QMessageBox.question(self,'Recuperação indisponível',
+                'A última edição ainda não foi gravada. Fechar mesmo assim?',
+                QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:
+            self._request_recovery()
+            event.ignore()
+            return
         self._save_ui_state()
         self.narration_panel.save_preferences()
         self._closing=True

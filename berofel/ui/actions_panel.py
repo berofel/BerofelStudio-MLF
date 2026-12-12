@@ -4,8 +4,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, QSettings
 from PySide6.QtWidgets import (QScrollArea, QWidget, QVBoxLayout, QHBoxLayout,
     QBoxLayout, QSizePolicy, QLabel, QLineEdit, QPushButton,
-    QTextEdit, QFrame, QCheckBox)
-from .wheel_controls import WheelGuardComboBox as QComboBox
+    QTextEdit, QFrame, QCheckBox, QComboBox)
 
 from berofel.services.action_scope import ScopeSpec, resolve_scope, scope_summary
 from berofel.services.model_paths import parakeet_tdt_model_dir
@@ -22,7 +21,6 @@ ACTIONS = [
     ('Transcrever · somente ASR local', 'transcribe'),
     ('Legendas automáticas · ASR local', 'subtitles'),
     ('Exportar legendas SRT do alcance', 'srt'),
-    ('Usar transcrição na narração', 'narration'),
 ]
 
 
@@ -80,7 +78,7 @@ class ActionsPanel(QScrollArea):
                                        'border-radius:9px;padding:3px 7px;font-size:9px;font-weight:750;')
         assistant_head.addWidget(self.local_badge)
         box.addLayout(assistant_head)
-        subtitle=QLabel('Analisar e revisar')
+        subtitle=QLabel('Limpeza automática')
         subtitle.setStyleSheet('font-size:15px;font-weight:800;color:#f1f3f5;')
         box.addWidget(subtitle)
         description=QLabel('Escolha o alcance e as funções. A fila Batata Quente executa as etapas '
@@ -145,10 +143,25 @@ class ActionsPanel(QScrollArea):
             box.addWidget(check)
             self.action_checks[key]=check
             self._action_labels[key]=label
+        self.context_intensity=QComboBox()
+        for label,value in (('Contexto · conservador','conservador'),
+                            ('Contexto · equilibrado','equilibrado'),
+                            ('Contexto · agressivo','agressivo')):
+            self.context_intensity.addItem(label,value)
+        self.context_intensity.setCurrentIndex(1)
+        self.context_intensity.setToolTip('Controla a intensidade da limpeza por contexto.')
+        self.context_intensity.currentIndexChanged.connect(self._update_plan)
+        box.addWidget(self.context_intensity)
+        self.timelapse_check=QCheckBox('Time lapse (2x)')
+        self.timelapse_check.setObjectName('automaticTimeLapse')
+        self.timelapse_check.setChecked(False)
+        self.timelapse_check.setToolTip('Independente da análise. Só acelera intervalos sem fala quando Remover silêncios estiver marcado; caso contrário, não altera a timeline.')
+        self.timelapse_check.toggled.connect(self._set_timelapse_preference)
+        box.addWidget(self.timelapse_check)
         presets=QHBoxLayout()
         self.presets_row=presets
         all_btn=QPushButton('Edição completa')
-        all_btn.setToolTip('Analisa os três módulos locais; revise as sugestões antes de aplicar.')
+        all_btn.setToolTip('Seleciona os três módulos locais.')
         all_btn.clicked.connect(lambda:self.set_actions(('silence','fillers','context')))
         presets.addWidget(all_btn)
         clear_btn=QPushButton('Desmarcar')
@@ -169,8 +182,8 @@ class ActionsPanel(QScrollArea):
         self.batch_button.clicked.connect(self._trigger_batch)
         box.addWidget(self.batch_button)
         self.action_buttons.append(self.batch_button)
-        hint=QLabel('Ao terminar: aprovar todos os cortes, escolher individualmente ou '
-                    'não cortar. As etapas concluídas ficam em cache. A edição na timeline continua livre.')
+        hint=QLabel('O lote é aplicado à timeline. Revise os clipes na própria timeline. '
+                    'Ctrl+Z desfaz todo o lote.')
         hint.setWordWrap(True)
         box.addWidget(hint)
         line_single=QFrame();line_single.setFrameShape(QFrame.Shape.HLine)
@@ -259,6 +272,13 @@ class ActionsPanel(QScrollArea):
     def checked_actions(self):
         return tuple(name for name,check in self.action_checks.items() if check.isChecked())
 
+    def timelapse_enabled(self):
+        return bool(self.timelapse_check.isChecked())
+
+    def _set_timelapse_preference(self,enabled):
+        if self.project is not None:
+            self.project.timelapse_enabled=bool(enabled)
+
     def set_actions(self, names):
         chosen=set(names)
         for key,check in self.action_checks.items():
@@ -280,7 +300,7 @@ class ActionsPanel(QScrollArea):
         if needs_text: stages.append('Parakeet TDT v3 ONNX INT8/CPU se necessário')
         stages.append('regras locais em Python')
         self.plan_label.setText('Limpeza local: ' + ' → '.join(stages) +
-            '\nSem Qwen/LLM. Cada corte aguarda revisão; Contexto sozinho não remove pausas.')
+            '\nSem Qwen/LLM. Contexto sozinho não remove pausas.')
         self.batch_button.setEnabled(not self._busy)
 
     def _trigger_batch(self):
@@ -310,6 +330,9 @@ class ActionsPanel(QScrollArea):
 
     def set_context(self, project, selected_ids, track_id, playhead):
         self.project=project
+        self.timelapse_check.blockSignals(True)
+        self.timelapse_check.setChecked(bool(getattr(project,'timelapse_enabled',False)))
+        self.timelapse_check.blockSignals(False)
         self.selected_ids=list(selected_ids)
         self.playhead=float(playhead)
         previous=self.track_combo.currentData() or track_id

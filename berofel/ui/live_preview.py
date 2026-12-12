@@ -325,6 +325,9 @@ class LivePreview(QObject):
         cmd, tmp, video, audio = self._prefetch
         if video.output.empty() or (audio.output.empty() and not audio.ended.is_set()):
             return False
+        old_duration=self._commands.duration
+        old_clock_offset=self._audio_clock_offset
+        was_waiting=self._waiting_next
         old_video, old_audio, old_tmp = self._video, self._audio, self._tmp
         self._video, self._audio, self._tmp, self._commands = video, audio, tmp, cmd
         self._activate_voice_control(cmd)
@@ -339,11 +342,17 @@ class LivePreview(QObject):
         self._ready = True
         self._time0 = time.monotonic()
         self._paused_total = 0.0
-        self._audio_clock_offset = (self._sink.processedUSecs()/1_000_000
-                                    if self._sink is not None else 0.0)
+        if self._sink is not None:
+            # The sink still plays the tail already queued from the old window.
+            # Anchor the next frame clock to the actual PCM boundary.
+            self._audio_clock_offset = (self._sink.processedUSecs()/1_000_000
+                                        if was_waiting else old_clock_offset+old_duration)
+        else:
+            self._audio_clock_offset = 0.0
         if self._waiting_next and self._sink is not None:
             self._sink.resume()
         self._waiting_next = False
+        self._fill_audio()
         self.status_changed.emit('Prévia contínua · avançando pelos cortes sem renderizar MP4.')
         return True
 
@@ -458,6 +467,10 @@ class LivePreview(QObject):
             self._next_requested = True
             self.next_requested.emit(next_at)
         if elapsed >= self._commands.duration - .015:
+            if (self._sink is not None and self._audio is not None and
+                    (self._audio_pending or not self._audio.output.empty())):
+                # Let the sink queue the old tail before replacing its reader.
+                return
             if next_at >= self._project_end-.02:
                 self.stop()
                 self.position_changed.emit(next_at)

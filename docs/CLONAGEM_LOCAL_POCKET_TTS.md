@@ -4,7 +4,7 @@
 
 ## Estado confirmado em 18/11/2026
 
-O ambiente `C:\Users\Berofel\AppData\Local\BFS\venv` tem `pocket-tts 4.0.1` e `torch 2.15.0`. A voz de catálogo carrega em CPU. Neste computador, o modelo reportou `has_voice_cloning=False`; o comando `hf auth whoami` retornou “Not logged in” e o acesso ao checkpoint português foi bloqueado com `WinError 10013`. Portanto, a clonagem pessoal ainda não está habilitada nem validada aqui. O botão/fluxo de ativação não pode substituir esse requisito de acesso.
+O ambiente `[caminho local omitido]` tem `pocket-tts 4.0.1` e `torch 2.15.0`. A voz de catálogo carrega em CPU. Neste computador, o modelo reportou `has_voice_cloning=False`; o comando `hf auth whoami` retornou “Not logged in” e o acesso ao checkpoint português foi bloqueado com `WinError 10013`. Portanto, a clonagem pessoal ainda não está habilitada nem validada aqui. O botão/fluxo de ativação não pode substituir esse requisito de acesso.
 
 O erro não significa que Pocket TTS dependa de uma API de geração. A inferência, o condicionamento da amostra, a síntese e o WAV são locais. A conexão com Hugging Face serve para obter uma vez o checkpoint autorizado; o aceite é controlado pelo titular da conta. Depois do checkpoint completo e dos demais arquivos necessários no cache local, a síntese pode funcionar sem conexão.
 
@@ -30,7 +30,7 @@ Após a ativação, use `TESTAR_POCKET_TTS.bat --clone --offline` para verificar
 
 ## O que o editor antigo fazia com Qwen3-TTS
 
-O ZIP `C:\Users\Berofel\Desktop\BerofelStudio_codigo_base_alpha\Berofel-Studio Python.zip` foi lido como arquivo ZIP; `Berofel-Studio-main` é uma pasta interna do ZIP, não um caminho de diretório independente no Windows. A implementação antiga tinha um worker oficial `qwen-tts` que chamava `create_voice_clone_prompt(ref_audio, ref_text)` e depois `generate_voice_clone`. Sem transcrição da gravação, usava `x_vector_only_mode=True`. Também separava o TTS em ambiente, mantinha modelos/processos e caches para reuso e implementava timeout, progresso e retomada.
+O ZIP `[caminho local omitido]` foi lido como arquivo ZIP; `Berofel-Studio-main` é uma pasta interna do ZIP, não um caminho de diretório independente no Windows. A implementação antiga tinha um worker oficial `qwen-tts` que chamava `create_voice_clone_prompt(ref_audio, ref_text)` e depois `generate_voice_clone`. Sem transcrição da gravação, usava `x_vector_only_mode=True`. Também separava o TTS em ambiente, mantinha modelos/processos e caches para reuso e implementava timeout, progresso e retomada.
 
 Além do backend PyTorch, o legado roteava para duas opções externas ao Python: `qwentts.cpp` nativo no Windows (requer executável e modelos fornecidos à parte) e um backend comunitário em WSL2/INT4 que compilava/instalava seu próprio runtime. O ZIP contém código e scripts para essas rotas, mas não contém `qwentts.exe`, pesos `.gguf` ou checkpoints `.safetensors`; portanto, não é uma instalação autônoma pronta para clonar. O código antigo demonstra uma arquitetura de backends e cache, não prova que os modelos estivessem instalados ou que a clonagem funcionasse neste PC.
 

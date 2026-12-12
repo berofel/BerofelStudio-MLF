@@ -203,9 +203,9 @@ Também foram executados pela interface: três falas reais em cada perfil Pure C
 
 ## Backup e restauração
 
-Antes da implementação foi criado o tag imutável `backup/qwen3-turbo-pre-multivoice-20261122`. O bundle de recuperação da base está em `C:\Users\Berofel\Desktop\BerofelStudio_codigo_base_alpha\BerofelStudio_Qwen3Turbo_PreMultivoice_20261122.bundle`; o bundle com esta implementação e o tag original está em `C:\Users\Berofel\Desktop\BerofelStudio_codigo_base_alpha\BerofelStudio_Qwen3MultiVoice_20261122.bundle`. Ambos são verificáveis com `git bundle verify <caminho>`. Para abrir uma cópia da implementação, execute `git clone --branch feat/qwen3-multivoice-narration <caminho-do-bundle> <pasta-nova>`. Para inspecionar a base anterior, na cópia execute `git switch --detach backup/qwen3-turbo-pre-multivoice-20261122`. Perfis, gravações, modelos e configurações do usuário estão fora da árvore Git; não foram editados nem copiados para esses bundles.
+Antes da implementação foi criado o tag imutável `backup/qwen3-turbo-pre-multivoice-20261122`. O bundle de recuperação da base está em `[caminho local omitido]`; o bundle com esta implementação e o tag original está em `[caminho local omitido]`. Ambos são verificáveis com `git bundle verify <caminho>`. Para abrir uma cópia da implementação, execute `git clone --branch feat/qwen3-multivoice-narration <caminho-do-bundle> <pasta-nova>`. Para inspecionar a base anterior, na cópia execute `git switch --detach backup/qwen3-turbo-pre-multivoice-20261122`. Perfis, gravações, modelos e configurações do usuário estão fora da árvore Git; não foram editados nem copiados para esses bundles.
 
-Bundle atualizado após o diagnóstico de troca de perfil: `C:\Users\Berofel\Desktop\BerofelStudio_codigo_base_alpha\BerofelStudio_Qwen3MultiVoice_20261122_after_profile_switch.bundle`. O arquivo inclui o HEAD da branch e a referência de backup acima; pode ser validado com `git bundle verify` e sua integridade confirmada pelo SHA-256 reportado na entrega.
+Bundle atualizado após o diagnóstico de troca de perfil: `[caminho local omitido]`. O arquivo inclui o HEAD da branch e a referência de backup acima; pode ser validado com `git bundle verify` e sua integridade confirmada pelo SHA-256 reportado na entrega.
 
 ### Revalidação offline da troca de lotes — 2026-11-22
 

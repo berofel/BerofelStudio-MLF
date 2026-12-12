@@ -6,8 +6,8 @@ or already persisted by the project.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
-from collections import Counter
+from dataclasses import asdict, dataclass, field, replace
+from collections import Counter, OrderedDict
 from difflib import SequenceMatcher
 from functools import lru_cache
 import re
@@ -18,6 +18,13 @@ import math
 from typing import Callable
 from .domain_terms import BASE_ANALYSIS_TERMS
 from .discourse_features import analyze_irony
+from .context_engine import (Segment as ContextSegment, VERSION as BCE_VERSION,
+                             analyze_with_graph as analyze_context_units)
+from .bce.discourse import PAIRED
+from .bce.visual_events import Scan, Span, scan_video, visual_promises
+from .bce.duration import _subtract, visual_gap_parts
+from .bce.visual_events import _merge as merge_visual_spans
+from .ffmpeg import ffmpeg_path
 
 from .ai_pipeline import AIOptions, run_analysis
 
@@ -27,6 +34,8 @@ class EditOptions:
     remove_silences: bool = False
     remove_fillers: bool = False
     analyze_context: bool = False
+    context_intensity: str = 'equilibrado'
+    target_seconds: float | None = None
 
     @property
     def empty(self) -> bool:
@@ -94,6 +103,8 @@ class EditPlan:
     reports: list[dict] = field(default_factory=list)
     metrics: dict = field(default_factory=dict)
     stats: dict = field(default_factory=dict)
+    context_analyses: dict = field(default_factory=dict, repr=False)
+    context_visual: dict = field(default_factory=dict, repr=False)
 
 
 _WORD_RE = re.compile(r"[\wÀ-ÿ]+(?:['’][\wÀ-ÿ]+)?", re.UNICODE)
@@ -110,7 +121,7 @@ _TIME_REFERENCES=frozenset({'hoje','ontem','amanhã','amanha','agora','depois','
                             'semana','mês','mes','ano','hora','minuto','segundo'})
 _CUES = ('quer dizer', 'ou melhor', 'na verdade', 'vamos de novo', 'pera', 'não,')
 _CONTINUATION = frozenset({'e', 'mas', 'porque', 'pois', 'então', 'quando', 'que', 'com'})
-_FILLERS = frozenset({'ahn', 'hum', 'hmm', 'ããã', 'ééé', 'éh'})
+_FILLERS = frozenset({'ah', 'ahn', 'hum', 'hmm', 'ããã', 'ééé', 'éh'})
 _EMPHASIS_WORDS = frozenset({'bem', 'demais', 'mais', 'menos', 'muito', 'muita',
                              'muitos', 'muitas', 'super', 'tão'})
 _PRESERVED_REPEAT_WORDS = frozenset({'é', 'não', 'tipo', 'né'}) | _EMPHASIS_WORDS
@@ -488,6 +499,110 @@ def _sentences(words: list[dict], clip_start: float, pauses: list[tuple[float, f
     return result
 
 
+_BCE_CACHE=OrderedDict()
+_BCE_CACHE_LOCK=threading.Lock()
+
+
+def _bce_review_evidence(analysis):
+    evidence=[[] for _ in analysis.decisions]
+    def unit_label(index):
+        unit=analysis.decisions[index].segment
+        return f'unidade {index+1} ({unit.start_ms/1000:.2f}–{unit.end_ms/1000:.2f} s na fonte)'
+
+    for edge in analysis.graph.edges:
+        relation=edge.relation.replace('_',' ')
+        strength='possível' if edge.strength=='possivel' else edge.strength
+        detail=' · '.join((f'vínculo {strength}',*edge.evidence))
+        evidence[edge.dependent].append(f'{relation} → {unit_label(edge.antecedent)} · {detail}')
+        evidence[edge.antecedent].append(f'{relation} ← {unit_label(edge.dependent)} · {detail}')
+    for index,unit in enumerate(analysis.pragmatics):
+        for label,reading in (('Intenção',unit.intent),('Emoção',unit.emotion),('Humor',unit.humor)):
+            if reading is None:
+                continue
+            cues=' · '.join(f'{unit_label(cue.unit)}: {cue.detail}' for cue in reading.evidence[:3])
+            evidence[index].append(f'{label} sugerido pelo contexto: {reading.label.replace("_"," ")}'
+                                   f' (força heurística {reading.confidence}) · {cues}')
+    for track in analysis.memory.tracks:
+        for mention in track.mentions:
+            evidence[mention.unit].append(f'Entidade “{track.entity.label}” em “{mention.form}”.')
+    for mention in analysis.memory.returns:
+        evidence[mention.current_unit].append(f'Retomada de {unit_label(mention.previous_unit)}.')
+    for index,reference in analysis.memory.unresolved:
+        evidence[index].append(f'Referência ambígua: “{reference}”.')
+    return [tuple(dict.fromkeys(items)) for items in evidence]
+
+
+def _bce_context_candidates(clip, report: dict, pause_spans: list[tuple[float, float]],
+                            control=None, intensity='equilibrado',
+                            neighbors=(), analysis_out=None) -> tuple[list[CutCandidate], list[str]]:
+    """Adapta palavras Parakeet/Silero ao BCE sem alterar tempos da origem."""
+    units=[]
+    for owner,words,pauses,editable in (
+            *((neighbor,neighbor_words,(),False) for neighbor,neighbor_words in neighbors),
+            (clip,report.get('words',[]),pause_spans,True)):
+        for sentence in _sentences(words,owner.start,pauses):
+            if control:control.checkpoint()
+            if not sentence:continue
+            start=round(sentence[0].start*1000)
+            end=round(sentence[-1].end*1000)
+            if start<round(owner.start*1000) or end>round(owner.end*1000) or end<=start:
+                continue
+            speakers={word.speaker for word in sentence if word.speaker is not None}
+            ambiguous=(len(speakers)>1 or any(right.start<left.end-.03
+                             for left,right in zip(sentence,sentence[1:])) or
+                       any(word.probability<.4 for word in sentence) or
+                       (len(sentence)==1 and len(sentence[0].text.split())>1))
+            visual_clear=bool(editable and any(
+                isinstance(region,dict) and region.get('verified') is True and
+                float(region.get('start',float('inf')))<=start/1000 and
+                float(region.get('end',float('-inf')))>=end/1000
+                for region in report.get('visual_clear_intervals',())))
+            units.append(ContextSegment(start,end,' '.join(word.text for word in sentence),
+                        editable=editable,visual_clear=visual_clear,
+                        speaker=next(iter(speakers)) if len(speakers)==1 else '',
+                        uncertain=ambiguous))
+    units.sort(key=lambda unit:(unit.start_ms,unit.end_ms))
+    if not units:return [],[]
+    groups=report.get('lexical_groups') or {}
+    group_key=tuple(sorted((str(k),str(v)) for k,v in groups.items()))
+    key=(BCE_VERSION,clip.id,clip.start,clip.end,getattr(clip,'speed',1.),
+         getattr(clip,'timeline_start',0.),tuple(units),intensity,group_key)
+    if control:control.checkpoint()
+    with _BCE_CACHE_LOCK:
+        analysis=_BCE_CACHE.get(key)
+        if analysis is not None:_BCE_CACHE.move_to_end(key)
+    if analysis is None:
+        analysis=analyze_context_units(units,intensity=intensity,lexical_groups=dict(group_key),
+                       check_cancel=(control.checkpoint if control else lambda:None))
+        if control:control.checkpoint()
+        with _BCE_CACHE_LOCK:
+            _BCE_CACHE[key]=analysis
+            _BCE_CACHE.move_to_end(key)
+            if len(_BCE_CACHE)>128:_BCE_CACHE.popitem(last=False)
+    candidates=[];protected=[]
+    if analysis_out is not None:
+        analysis_out[clip.id]=analysis
+    evidence=_bce_review_evidence(analysis)
+    for index,decision in enumerate(analysis.decisions):
+        if not decision.segment.editable:continue
+        if decision.action=='manter':
+            if decision.reasons:protected.extend(decision.reasons)
+            continue
+        unit=decision.segment
+        a=max(0.,unit.start_ms/1000-clip.start)
+        b=min(clip.end-clip.start,unit.end_ms/1000-clip.start)
+        if b-a<.04:continue
+        reason=('BCE 2.1 · '+('; '.join(decision.reasons) or 'análise contextual inconclusiva')+
+                ' · exige revisão individual.')
+        candidates.append(CutCandidate(clip.id,a,b,reason,
+            (f'tópico {decision.topic+1}',f'nota explicativa {decision.score}/100',
+             *decision.reasons,*evidence[index]),
+            decision.score,'context',
+            f'bce:{clip.id}:{unit.start_ms}:{unit.end_ms}',
+            () if unit.visual_clear else ('imagem não verificada',),True))
+    return candidates,protected
+
+
 def _context_candidates(clip, report: dict, pause_spans: list[tuple[float, float]],
                         control=None) -> tuple[list[CutCandidate], list[str]]:
     sentences = _sentences(report.get('words', []), clip.start, pause_spans)
@@ -731,7 +846,7 @@ def _filler_candidates(clip, report: dict) -> list[CutCandidate]:
         token=_tokens(text)
         if not token or end<=start: continue
         normalized=token[0]
-        extended=bool(re.search(r'(?:é|ã|a|h){2,}', normalized))
+        extended=bool(re.fullmatch(r'(?:[aãé]{2,}h*|h{2,})',normalized))
         is_filler=normalized in _FILLERS or extended
         raw_probability=item.get('probability')
         try:
@@ -790,7 +905,7 @@ def _filler_candidates(clip, report: dict) -> list[CutCandidate]:
     return [c for c in found if c.end-c.start >= .025]
 
 
-def _merge_candidates(candidates: list[CutCandidate]) -> tuple[list[CutCandidate], int]:
+def _merge_candidates(candidates: list[CutCandidate], *, mark_overlaps=True) -> tuple[list[CutCandidate], int]:
     """Deduplicate exact proposals but never fuse distinct overlapping cuts.
 
     Overlap must remain visible to reviewers and is tagged so the UI can keep
@@ -810,6 +925,8 @@ def _merge_candidates(candidates: list[CutCandidate]) -> tuple[list[CutCandidate
             if right.start >= left.end-.02:break
             if min(left.end,right.end)-max(left.start,right.start)>.02:
                 conflict_indices.update((index,other));pairs+=1
+    if not mark_overlaps:
+        return unique,pairs
     result=[replace(candidate,risk_flags=tuple(dict.fromkeys(candidate.risk_flags+
                 (('overlaps another module suggestion',) if index in conflict_indices else ())))
                 ) for index,candidate in enumerate(unique)]
@@ -818,7 +935,9 @@ def _merge_candidates(candidates: list[CutCandidate]) -> tuple[list[CutCandidate
 
 def analyze_automatic_cleanup(clips, options: EditOptions, *, known_words=None,
                               analyze: Callable=run_analysis, progress=None,
-                              control=None, stage=None, ai_options=None) -> EditPlan:
+                              control=None, stage=None, ai_options=None,
+                              context_neighbors=None, director_pins=None,
+                              sequence_duration=False) -> EditPlan:
     """Run selected modules, sharing existing cached Silero and Parakeet data.
 
     ``silence`` is the existing Silero route; ``transcribe`` is the existing
@@ -830,6 +949,8 @@ def analyze_automatic_cleanup(clips, options: EditOptions, *, known_words=None,
         plan.stats={'empty_selection':True,'vad_calls':0,'transcription_calls':0}
         return plan
     known_words=known_words or {}
+    context_neighbors=context_neighbors or {}
+    director_pins=director_pins or {}
     needs_vad=options.remove_silences or options.analyze_context
     needs_text=options.remove_fillers or options.analyze_context
     opts=ai_options or AIOptions(enable_qwen=False)
@@ -862,11 +983,12 @@ def analyze_automatic_cleanup(clips, options: EditOptions, *, known_words=None,
         current.update({key:value for key,value in report.items() if key not in ('speech','suggestions')})
     # Attach persisted transcript words to VAD reports when no transcription ran.
     lexical_seconds=0.;filler_seconds=0.;context_seconds=0.;planning_started=time.perf_counter()
+    context_analyses=plan.context_analyses
     for clip in clips:
         report=reports_by_id.setdefault(clip.id,{'clip_id':clip.id,'title':clip.title,'words':[],'speech':[],'suggestions':[]})
         if not report.get('words') and clip.id in known_words:
             report['words']=list(known_words[clip.id])
-        if options.remove_silences:
+        if options.remove_silences or options.target_seconds is not None:
             for finding in vad_data.get('suggestions',[]):
                 if finding.get('clip_id')==clip.id:
                     source_module=('speedup' if finding.get('type')=='speedup' else 'silence')
@@ -889,18 +1011,48 @@ def analyze_automatic_cleanup(clips, options: EditOptions, *, known_words=None,
                     pauses.append((clip.start+float(left['end']),clip.start+float(right['start'])))
             lexical_started=time.perf_counter()
             context,protected=_context_candidates(clip,report,pauses,control=control)
+            bce, bce_protected=_bce_context_candidates(
+                clip,report,pauses,control=control,intensity=options.context_intensity,
+                neighbors=context_neighbors.get(clip.id,()),analysis_out=context_analyses)
             elapsed=time.perf_counter()-lexical_started
             context_seconds+=elapsed;lexical_seconds+=elapsed
-            plan.candidates.extend(context)
+            if sequence_duration:
+                plan.candidates.extend(_duration_speech_candidates(clip,context_analyses.get(clip.id)))
+            else:
+                plan.candidates.extend(bce)
+                plan.candidates.extend(candidate for candidate in context if not any(
+                    candidate.start<current.end-.02 and candidate.end>current.start+.02
+                    for current in bce))
             plan.stats.setdefault('context_protected',[]).extend(
-                {'clip_id':clip.id,'reason':reason} for reason in protected)
+                {'clip_id':clip.id,'reason':reason} for reason in (*protected,*bce_protected))
         plan.reports.append(report)
-    plan.candidates,overlaps=_merge_candidates(plan.candidates)
+    plan.stats['bce_review']={
+        clip_id:{
+            'units':[(item.segment.start_ms,item.segment.end_ms,item.segment.editable)
+                     for item in analysis.decisions],
+            'edges':[asdict(edge) for edge in analysis.graph.edges],
+            'protected':list(analysis.protected_units),
+            'review':list(analysis.review_units),
+            'timing':[(window.start_ms,window.end_ms) for window in analysis.timing_windows],
+        } for clip_id,analysis in context_analyses.items()
+    }
+    visual_started=time.perf_counter()
+    _review_context_media(clips,plan,context_analyses,director_pins,control,stage,
+                          sequence_duration=sequence_duration)
+    visual_elapsed=time.perf_counter()-visual_started
+    plan.stats['visually_checked_windows']=sequence_duration
+    plan.candidates,overlaps=_merge_candidates(plan.candidates,mark_overlaps=not sequence_duration)
     planning_seconds=time.perf_counter()-planning_started
+    pipeline_phases={name:round(sum(data.get('phase_seconds',{}).get(name,0.)
+                                    for data in (vad_data,text_data)),4)
+                     for name in ('extract','vad','parakeet')
+                     if any(name in data.get('phase_seconds',{}) for data in (vad_data,text_data))}
     plan.metrics={'vad_pipeline_seconds':round(vad_seconds,4),
                   'transcription_pipeline_seconds':round(text_seconds,4),
                   'text_rules_seconds':round(lexical_seconds,4),
                   'context_rules_seconds':round(context_seconds,4),
+                  'visual_review_seconds':round(visual_elapsed,4),
+                  'pipeline_phase_seconds':pipeline_phases,
                   'filler_rules_seconds':round(filler_seconds,4),
                   'cut_planning_seconds':round(max(0.,planning_seconds-lexical_seconds),4),
                   'analysis_seconds':round(time.perf_counter()-started,4),
@@ -920,3 +1072,191 @@ def analyze_automatic_cleanup(clips, options: EditOptions, *, known_words=None,
     plan.stats['text_feature_cache_hits']=sum(after.hits-before.hits for before,after in zip(feature_cache_before,feature_cache_after))
     plan.stats['text_feature_cache_misses']=sum(after.misses-before.misses for before,after in zip(feature_cache_before,feature_cache_after))
     return plan
+
+
+def _duration_speech_candidates(clip,analysis):
+    if analysis is None:
+        return
+    review=set(analysis.review_units)
+    evidence=_bce_review_evidence(analysis)
+    for edge in analysis.graph.edges:
+        if edge.strength!='forte':
+            review.add(edge.antecedent)
+            if edge.relation in PAIRED:
+                review.add(edge.dependent)
+    for index,decision in enumerate(analysis.decisions):
+        unit=decision.segment
+        if not unit.editable or unit.uncertain or index in analysis.protected_units:
+            continue
+        needs_review=index in review or decision.action=='revisar'
+        yield CutCandidate(clip.id,unit.start_ms/1000-clip.start,unit.end_ms/1000-clip.start,
+            'BCE 2.1 · inclusão individual no cálculo de duração.' if needs_review else
+            'BCE 2.1 · trecho elegível para a prévia de duração.',
+            (*decision.reasons,*evidence[index]),decision.score,'context',
+            f'bce:{clip.id}:{unit.start_ms}:{unit.end_ms}',(),needs_review)
+
+
+def _duration_visual_candidates(clip,candidates,analysis,scan,pins,guard,span):
+    promises=visual_promises(item.segment for item in analysis.decisions)
+    silence={'silence','speedup'}
+    pauses=merge_visual_spans(span(item) for item in candidates if item.source_module in silence)
+    safe_pauses=visual_gap_parts(analysis,pauses,scan,promises) if scan is not None else pauses
+    barriers=merge_visual_spans(pins if scan is not None else (*pins,*promises))
+    safe_pauses=tuple(_subtract(safe_pauses,barriers))
+    if guard is not None:
+        guard['pinned']=[(part.start_ms,part.end_ms) for part in
+                         merge_visual_spans((*pins,*_subtract(pauses,safe_pauses)))]
+    speech=[item for item in candidates if item.source_module not in silence]
+    if scan is not None:
+        allowed={item.span:item.reasons for item in analysis.review_visual(
+            [span(item) for item in speech],scan,pinned=pins) if item.action=='sem_objecao'}
+    else:
+        allowed={span(item):() for item in speech if not any(span(item).overlaps(pin) for pin in barriers)}
+    for item in candidates:
+        window=span(item)
+        if item.source_module in silence:
+            for safe in safe_pauses:
+                a,b=max(window.start_ms,safe.start_ms),min(window.end_ms,safe.end_ms)
+                if b-a>=40:
+                    visual=()
+                    if scan is not None:
+                        visual=('Janela verificada pelo FFmpeg.',)
+                        if (a,b)!=(window.start_ms,window.end_ms):
+                            visual+=('Bordas limitadas pela cobertura visual ou por trechos protegidos.',)
+                    yield replace(item,start=a/1000-clip.start,end=b/1000-clip.start,
+                                  id=f'{item.id}:{a}:{b}',evidence=(*item.evidence,*visual))
+        elif window in allowed:
+            yield replace(item,evidence=(*item.evidence,*allowed[window]))
+
+
+def _source_span(clip,candidate):
+    start=round((clip.start+candidate.start)*1000)
+    return Span(start,max(start+1,round((clip.start+candidate.end)*1000)))
+
+
+def _review_context_media(clips, plan, analyses, pins_by_clip, control, stage, *,
+                          sequence_duration=False):
+    """Conferir imagem em janelas candidatas, com cache independente do ASR."""
+    from pathlib import Path
+    check=control.checkpoint if control else lambda:None
+    by_clip={}
+    for candidate in plan.candidates:
+        by_clip.setdefault(candidate.clip_id,[]).append(candidate)
+    media_by_clip={}
+    windows_by_media={}
+    for clip in clips:
+        check()
+        if (getattr(clip,'kind','')!='video' or not (sequence_duration or clip.id in analyses)
+                or clip.id not in by_clip):
+            continue
+        source=Path(clip.source)
+        if source.is_file():
+            source=source.resolve()
+            media_by_clip[clip.id]=source
+            windows_by_media.setdefault(source,[]).extend(
+                _source_span(clip,item) for item in by_clip[clip.id] if item.end-item.start>=.03)
+    scans={}
+    for media,windows in windows_by_media.items():
+        if windows:
+            if stage:stage('BCE 2.1 · conferir imagem nos trechos candidatos')
+            scans[media]=_visual_scan(str(media),tuple(merge_visual_spans(windows)),check)
+    plan.stats['visual_sources_checked']=len(scans)
+    result=[]
+    for clip in clips:
+        check()
+        candidates=by_clip.get(clip.id,[])
+        analysis=analyses.get(clip.id)
+        pins=tuple(pins_by_clip.get(clip.id,()))
+        guard=plan.stats['bce_review'].get(clip.id)
+        if (pins or sequence_duration) and guard is None:
+            guard={'units':[],'edges':[],'protected':[],'review':[],'timing':[]}
+            plan.stats['bce_review'][clip.id]=guard
+        if guard is not None:
+            guard['pinned']=[(pin.start_ms,pin.end_ms) for pin in pins]
+        def span(candidate):
+            return _source_span(clip,candidate)
+        windows=[span(candidate) for candidate in candidates if candidate.end-candidate.start>=.03]
+        scan=scans.get(media_by_clip.get(clip.id))
+        if sequence_duration and analysis is None:
+            analysis=analyze_context_units(())
+        if sequence_duration:
+            if getattr(clip,'kind','')=='video' and scan is None:
+                scan=Scan(warnings=('Arquivo de vídeo indisponível.',))
+            if scan is not None:
+                plan.context_visual[clip.id]=scan
+            result.extend(_duration_visual_candidates(clip,candidates,analysis,scan,pins,guard,span))
+            continue
+        if plan.options.target_seconds is not None:
+            if analysis is None:
+                raise ValueError('Duração-alvo exige fala transcrita para avaliar o que deve permanecer.')
+            duration=analysis.plan_duration(round(plan.options.target_seconds*1000),round(clip.end*1000),
+                removable=windows,pinned=pins,scan=scan,check_cancel=check)
+            plan.stats['duration_preview']=asdict(duration)
+            result.extend(CutCandidate(clip.id,cut.start_ms/1000-clip.start,
+                          cut.end_ms/1000-clip.start,'Proposta da duração-alvo.',
+                          ('BCE 2.1 · revisar o intervalo antes de aplicar',),0,'context',
+                          f'duration:{clip.id}:{cut.start_ms}:{cut.end_ms}',(),True)
+                          for cut in duration.cuts)
+            continue
+        for candidate in candidates:
+            interval=span(candidate)
+            protected=[pin for pin in pins if interval.overlaps(pin)]
+            if scan is not None:
+                advice=analysis.review_visual((interval,),scan)[0]
+                protected.extend(advice.protected)
+                guard.setdefault('pinned',[]).extend((part.start_ms,part.end_ms)
+                                                     for part in advice.protected)
+            if protected:
+                if candidate.source_module not in ('silence','speedup'):
+                    continue
+                pieces=_subtract((interval,),merge_visual_spans(protected))
+            else:
+                pieces=(interval,)
+            for piece in pieces:
+                if piece.end_ms-piece.start_ms<40:
+                    continue
+                item=candidate
+                if piece!=interval:
+                    item=replace(item,start=piece.start_ms/1000-clip.start,
+                                 end=piece.end_ms/1000-clip.start,
+                                 id=f'{item.id}:{piece.start_ms}:{piece.end_ms}',
+                                 evidence=item.evidence+('subintervalo protegido preservado',))
+                if scan is None:
+                    result.append(item)
+                    continue
+                advice=analysis.review_visual((piece,),scan)[0] if protected else advice
+                if advice.protected:
+                    continue
+                if advice.reasons:
+                    item=replace(item,evidence=(*item.evidence,*advice.reasons))
+                if advice.action=='revisar':
+                    item=replace(item,requires_individual_review=True,
+                                 risk_flags=item.risk_flags+advice.reasons)
+                result.append(item)
+    plan.candidates=result
+
+
+_VISUAL_CACHE=OrderedDict()
+
+
+def _visual_scan(source, windows, check):
+    from pathlib import Path
+    binary=Path(ffmpeg_path())
+    media=Path(source).resolve()
+    stat=media.stat()
+    runtime=binary.stat()
+    key=(BCE_VERSION,media,stat.st_size,stat.st_mtime_ns,binary,
+         runtime.st_size,runtime.st_mtime_ns,windows)
+    with _BCE_CACHE_LOCK:
+        cached=_VISUAL_CACHE.get(key)
+        if cached is not None:
+            _VISUAL_CACHE.move_to_end(key)
+            return cached
+    scan=scan_video(media,windows,ffmpeg=str(binary),check_cancel=check)
+    check()
+    if not scan.warnings:
+        with _BCE_CACHE_LOCK:
+            _VISUAL_CACHE[key]=scan
+            if len(_VISUAL_CACHE)>16:
+                _VISUAL_CACHE.popitem(last=False)
+    return scan

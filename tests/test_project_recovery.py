@@ -2,10 +2,11 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from berofel.core.project import Project
-from berofel.services.project_recovery import (load_project, newer_autosave,
-    newer_autosave_project, write_autosave_snapshot)
+from berofel.services.project_recovery import (delete_recovery, load_project, load_recovery,
+    newer_autosave, newer_autosave_project, recovery_entries, recovery_file, write_autosave_snapshot)
 
 
 class ProjectRecoveryTests(unittest.TestCase):
@@ -86,6 +87,26 @@ class ProjectRecoveryTests(unittest.TestCase):
         self.assertIsNone(write_autosave_snapshot(
             snapshot, self.original, expected_mtime_ns=expected))
         self.assertFalse(self.backup.exists())
+
+    def test_central_recovery_after_external_save_opens_as_draft_and_can_be_deleted(self):
+        root=Path(self.temp.name)/'recovery'
+        with patch.dict(os.environ,{'BEROFEL_RECOVERY_DIR':str(root)}):
+            stamp=self.original.stat().st_mtime_ns
+            destination=recovery_file(str(self.original),'')
+            working=Project(name='recovered',path=str(self.original))
+            write_autosave_snapshot(working,working.path,stamp,destination=destination)
+            (_,file,info),=recovery_entries()
+            self.assertEqual(load_recovery(file,info).path,str(self.original))
+
+            Project(name='new manual save').save(str(self.original))
+            os.utime(self.original,ns=(stamp+2_000_000,stamp+2_000_000))
+            self.assertEqual(load_recovery(file,info).path,'')
+            self.assertEqual(load_recovery(file,info).name,'recovered')
+            with self.assertRaises(ValueError):
+                delete_recovery(self.original)
+            delete_recovery(file)
+            self.assertEqual(recovery_entries(),[])
+            self.assertEqual(Project.load(str(self.original)).name,'new manual save')
 
 
 if __name__ == '__main__':

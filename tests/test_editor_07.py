@@ -355,6 +355,37 @@ class FFmpegPrecisionTests(unittest.TestCase):
 if __name__ == '__main__':unittest.main()
 
 class AdditionalEditingTests(unittest.TestCase):
+    def test_zoom_transition_renders_every_frame_with_animated_scale(self):
+        with tempfile.TemporaryDirectory(prefix='bfs_zoom_') as temp:
+            root=Path(temp)
+            project=Project(width=160,height=90,fps=24)
+            clips=[]
+            for index,color in enumerate(('red','blue')):
+                source=root/f'{color}.mp4'
+                subprocess.run([ffmpeg_path(),'-hide_banner','-loglevel','error',
+                    '-f','lavfi','-i',f'color={color}:s=160x90:r=24:d=2',
+                    '-c:v','libx264',str(source)],check=True,capture_output=True,timeout=20)
+                clips.append(project.add_clip(Clip(str(source),0,2,
+                    track_id=project.tracks[0].id,timeline_start=index*2)))
+            self.assertTrue(project.transition_overlap(clips[0].id,clips[1].id,.5,'zoom'))
+            preview=prepare_commands(project,0,root/'preview',160,24)
+            playback=subprocess.run(preview.video,capture_output=True,timeout=25)
+            self.assertEqual(playback.returncode,0,playback.stderr.decode(errors='replace'))
+            self.assertEqual(len(playback.stdout),84*160*90*4)
+            # Don't split the live preview inside the visual and audio fades.
+            first=prepare_commands(project,0,root/'first',160,24,window=1.75)
+            following=prepare_commands(project,first.duration,root/'following',160,24)
+            self.assertEqual((first.duration,following.source_time),(1.5,1.5))
+            for commands,frame_count in ((first,36),(following,48)):
+                frames=subprocess.run(commands.video,capture_output=True,timeout=25)
+                self.assertEqual(frames.returncode,0,frames.stderr.decode(errors='replace'))
+                self.assertEqual(len(frames.stdout),frame_count*160*90*4)
+            output=root/'transition.mp4'
+            export_project(project,str(output))
+            duration,has_video,_=media_info(str(output))
+            self.assertTrue(has_video)
+            self.assertAlmostEqual(duration,3.5,delta=.1)
+
     def test_transition_crossfades_separated_audio_in_preview_and_export(self):
         import numpy as np
         with tempfile.TemporaryDirectory(prefix='bfs_transition_av_') as temp:

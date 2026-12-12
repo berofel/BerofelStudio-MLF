@@ -7,8 +7,8 @@ Data: 18/11/2026. Esta auditoria registra o estado encontrado no workspace Windo
 | Item | Evidência | Estado |
 |---|---|---|
 | Código aberto pelo launcher da raiz | `ABRIR_BEROFELSTUDIO.bat --verificar` selecionou `BerofelStudio\BerofelStudio 1`, carregou `berofel.__version__ = 0.10.0-alpha.1` e passou no diagnóstico. | Confirmado |
-| Pacote-base solicitado | Busca em `C:\Users\Berofel\Desktop` não encontrou `BerofelStudio_Studio_0_9_2_Previa_Cortes_Windows.zip`. | Ausente; a proveniência exata da árvore atual em relação ao ZIP não pode ser conferida. Não substituir a árvore atual por uma versão mais antiga. |
-| Código legado | `C:\Users\Berofel\Desktop\BerofelStudio_codigo_base_alpha\Berofel-Studio Python.zip` está presente. Há referências visuais extraídas em `legacy_ui_reference\interface_3_1.png` e `interface_3_2.png`. | Disponível como referência |
+| Pacote-base solicitado | Busca em `[caminho local omitido]` não encontrou `BerofelStudio_Studio_0_9_2_Previa_Cortes_Windows.zip`. | Ausente; a proveniência exata da árvore atual em relação ao ZIP não pode ser conferida. Não substituir a árvore atual por uma versão mais antiga. |
+| Código legado | `[caminho local omitido]` está presente. Há referências visuais extraídas em `legacy_ui_reference\interface_3_1.png` e `interface_3_2.png`. | Disponível como referência |
 | Planejamento | `BerofelStudio_Plano_Mestre_Codex\AGENTS.md`, plano mestre, checklist e auditoria de migração foram lidos. | Disponível fora da raiz do app |
 | Contrato persistente | `AGENTS.md` foi copiado para esta raiz e seus caminhos foram ajustados para o pacote de planejamento/ZIP legado no diretório pai. | Presente no código atual |
 | Configuração do pacote Python | `requirements.txt`, `requirements-core.txt`, `requirements-ai.txt` e `requirements-pocket-tts.txt` existem; `pyproject.toml` não existe. | A instalação usa BAT/venv; não há configuração pyproject para lint/build |
@@ -36,6 +36,6 @@ Data: 18/11/2026. Esta auditoria registra o estado encontrado no workspace Windo
 
 Para auditar a origem da versão inicial, disponibilize o arquivo em:
 
-`C:\Users\Berofel\Desktop\BerofelStudio_codigo_base_alpha\BerofelStudio_Studio_0_9_2_Previa_Cortes_Windows.zip`
+`[caminho local omitido]`
 
 O arquivo não é necessário para continuar corrigindo a árvore atual; é necessário para confirmar a importação contra a base específica e preencher a comparação histórica.

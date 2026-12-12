@@ -2,6 +2,9 @@
 from __future__ import annotations
 import os
 import hashlib
+import json
+import inspect
+import threading
 from pathlib import Path
 import subprocess
 
@@ -10,11 +13,12 @@ from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QLabel, QTextEdit,
                                QPushButton, QCheckBox, QFileDialog, QLineEdit, QHBoxLayout,
                                QMessageBox, QScrollArea, QInputDialog,
-                               QGroupBox, QSizePolicy, QBoxLayout, QTabWidget)
-from .wheel_controls import (WheelGuardComboBox as QComboBox,
-    WheelGuardDoubleSpinBox as QDoubleSpinBox, WheelGuardSlider as QSlider)
+                               QGroupBox, QSizePolicy, QBoxLayout, QTabWidget,
+                               QDialog, QDialogButtonBox, QTableWidget,
+                               QTableWidgetItem, QHeaderView, QComboBox,
+                               QDoubleSpinBox, QSlider)
 
-from berofel.services.narration_service import (LANGUAGES, NarrationRequest,
+from berofel.services.narration_service import (HISS_OPTIONS, PUREC, LANGUAGES, NarrationRequest,
                                                 validate_clone_conditioning)
 from berofel.services.voice_dsp import VOICE_EQ_PRESETS, clip_voice_eq
 from berofel.services.voice_presets import VoicePresetManager
@@ -24,18 +28,29 @@ _VOICE_REFERENCE_THREADS=set()
 
 
 class _VoiceReferenceInspection(QThread):
-    completed = Signal(str, object, object)
+    completed = Signal(object, str, object, object)
+    cancelled = Signal(object, str)
 
     def __init__(self, source: str):
         super().__init__()
         self.source = source
+        self.cancel_event = threading.Event()
+
+    def cancel(self):
+        self.cancel_event.set()
 
     def run(self):
         try:
             from berofel.services.audio_reference import inspect_voice_reference
-            self.completed.emit(self.source, inspect_voice_reference(self.source), None)
+            report = inspect_voice_reference(self.source,
+                                             cancel_event=self.cancel_event)
+            self.completed.emit(self, self.source, report, None)
         except Exception as exc:
-            self.completed.emit(self.source, None, str(exc))
+            from berofel.services.process_control import ProcessCancelled
+            if isinstance(exc, ProcessCancelled):
+                self.cancelled.emit(self, self.source)
+                return
+            self.completed.emit(self, self.source, None, str(exc))
 
 
 class NarrationPanel(QScrollArea):
@@ -46,15 +61,34 @@ class NarrationPanel(QScrollArea):
         self.on_use_transcript = None
         self.on_prepare_voice = None
         self.on_transcribe_reference = None
+        self.on_verify_last = None
+        self.on_compare_identity = None
+        self.on_regenerate_segment = None
         self.last_audio = ''
+        self.last_request = None
+        self.last_spoken_text = ''
+        self.last_segment_quality = None
+        self.last_interpretation_note = ''
+        self.last_bvi_note = ''
+        self.last_engine = ''
+        self.last_threads = None
+        self.last_reference_path = ''
+        self.last_voice_consent = False
         self.audio_history=[]
         self._voice_reference_quality_cache={}
         self._voice_reference_inspections={}
         self._voice_reference_inspection_modes={}
         self._voice_reference_warning_seen=set()
         self._reviewed_reference_key=''
+        self._hybrid_guide_window=None
         self.setWidgetResizable(True)
-        self.setVerticalScrollBarPolicy(self.verticalScrollBarPolicy())
+        # The global theme intentionally collapses most scrollbars.  The
+        # narration panel is much taller than its dock, so keep a visible,
+        # discoverable scrollbar here instead of letting controls appear to
+        # vanish when the user scrolls the panel.
+        self.setObjectName('narrationPanelScroll')
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.verticalScrollBar().setObjectName('narrationPanelVerticalScrollBar')
         self.setHorizontalScrollBarPolicy(self.horizontalScrollBarPolicy())
         page = QWidget()
         outer = QVBoxLayout(page)
@@ -81,6 +115,7 @@ class NarrationPanel(QScrollArea):
         layout.addWidget(QLabel('Texto para narrar'))
         self.text = QTextEdit()
         self.text.setPlaceholderText('Digite sua narração, um roteiro, uma correção de fala...')
+        self.text.setToolTip('Sem limite artificial de caracteres. Textos extensos são divididos em trechos seguros quando necessário e entregues como um único WAV.')
         self.text.setMinimumHeight(145)
         layout.addWidget(self.text)
         fill = QPushButton('↳ Trazer transcrição dos blocos selecionados')
@@ -150,6 +185,7 @@ class NarrationPanel(QScrollArea):
         self.activate_cloning = QPushButton('')
         self.activate_cloning.hide()
         self.clone_engine = QComboBox()
+        self.clone_engine.addItem('Escolha o motor de narração', '__select_engine__')
         try:
             from berofel.services.qwen3_purec_tts import is_ready as purec_qwen_ready
             if purec_qwen_ready():
@@ -158,9 +194,9 @@ class NarrationPanel(QScrollArea):
                 self.clone_engine.addItem('Turbo — Pure C Mixer · 6 threads',
                                            'qwen3-tts-purec-mixed')
                 self.clone_engine.insertSeparator(self.clone_engine.count())
-            self.clone_engine.addItem('Recomendado para clonagem · Original Qwen3-TTS Base', 'qwen3-tts-local')
+            self.clone_engine.addItem('Manual · Original Qwen3-TTS Base', 'qwen3-tts-local')
         except (OSError,ValueError,ImportError):
-            self.clone_engine.addItem('Original · Qwen3-TTS Base', 'qwen3-tts-local')
+            self.clone_engine.addItem('Manual · Original Qwen3-TTS Base', 'qwen3-tts-local')
         try:
             from berofel.services.qwen3_native_tts import is_ready as native_qwen_ready
             if native_qwen_ready():
@@ -185,6 +221,17 @@ class NarrationPanel(QScrollArea):
         self.purec_threads.currentIndexChanged.connect(lambda _index:self._update_custom())
         layout.addWidget(self.purec_thread_label)
         layout.addWidget(self.purec_threads)
+        self.sampling_label=QLabel('Amostragem do Qwen')
+        self.sampling_profile=QComboBox()
+        self.sampling_profile.addItem('Padrão do Qwen','steady')
+        self.sampling_profile.addItem('Naturalidade experimental','natural')
+        self.sampling_profile.setToolTip(
+            'A opção experimental altera levemente a amostragem, sem mudar o modelo. '
+            'Ela pode aumentar a variação, mas também afetar dicção e consistência; compare '
+            'o mesmo texto e a mesma voz antes de escolher.')
+        layout.addWidget(self.sampling_label)
+        layout.addWidget(self.sampling_profile)
+        self.sampling_profile.currentIndexChanged.connect(self._schedule_preferences_save)
         self.reference_text = QLineEdit()
         self.reference_text.setPlaceholderText('Transcrição exata do trecho escolhido — confira o horário em Verificar gravação')
         self.reference_text.setToolTip('A gravação completa é varrida e o Qwen usa uma janela curta. No Original, o texto precisa corresponder exatamente ao áudio dessa janela, não à transcrição do arquivo inteiro.')
@@ -197,12 +244,202 @@ class NarrationPanel(QScrollArea):
             'o texto corresponder ao trecho falado.')
         self.reference_text_reviewed.setVisible(False)
         layout.addWidget(self.reference_text_reviewed)
+        self.hybrid_icl_enabled=QCheckBox('Usar guia ICL de atuação (experimental)')
+        self.hybrid_icl_enabled.setChecked(False)
+        self.hybrid_icl_enabled.setToolTip(
+            'No Original Qwen Base local, combina o embedding do perfil de identidade '
+            'com códigos e transcrição de uma guia. É uma hipótese experimental: os '
+            'códigos também podem influenciar timbre e dicção.')
+        layout.addWidget(self.hybrid_icl_enabled)
+        self.hybrid_guide_profile=QComboBox()
+        self.hybrid_guide_profile.addItem('Selecione um perfil autorizado para a guia', '')
+        layout.addWidget(self.hybrid_guide_profile)
+        self.hybrid_guide_analyze=QPushButton('Analisar janela da guia')
+        layout.addWidget(self.hybrid_guide_analyze)
+        self.hybrid_guide_text=QLineEdit()
+        self.hybrid_guide_text.setPlaceholderText('Transcrição literal revisada da janela da guia')
+        layout.addWidget(self.hybrid_guide_text)
+        self.hybrid_guide_reviewed=QCheckBox('Conferi a transcrição exata da guia ICL')
+        self.hybrid_guide_same_speaker=QCheckBox(
+            'Confirmo que a guia é da mesma pessoa do perfil de identidade')
+        self.hybrid_guide_window_note=QLabel(
+            'A janela vocal será selecionada localmente na preparação do prompt.')
+        self.hybrid_guide_window_note.setWordWrap(True)
+        layout.addWidget(self.hybrid_guide_reviewed)
+        layout.addWidget(self.hybrid_guide_same_speaker)
+        layout.addWidget(self.hybrid_guide_window_note)
+        self.hybrid_guide_profile.currentIndexChanged.connect(self._hybrid_guide_changed)
+        self.hybrid_guide_analyze.clicked.connect(self._analyze_hybrid_guide)
+        self.hybrid_guide_text.textChanged.connect(
+            lambda: self.hybrid_guide_reviewed.setChecked(False))
+        self.hybrid_icl_enabled.toggled.connect(self._update_custom)
+        self.use_emotional_reference=QCheckBox(
+            'Transferir o estilo desta gravação (Pure C experimental)')
+        self.use_emotional_reference.setToolTip(
+            'Usa a própria amostra autorizada como referência de interpretação em toda a narração. '
+            'Escolha uma gravação com a emoção desejada, transcreva com Parakeet e revise o texto. '
+            'O servidor precisa recarregar ao ativar/trocar a referência; a síntese pode ficar mais lenta. '
+            'Não troca automaticamente de emoção frase a frase.')
+        self.use_emotional_reference.setVisible(False)
+        self.use_emotional_reference.toggled.connect(
+            self._update_emotional_reference_visibility)
+        layout.addWidget(self.use_emotional_reference)
+        interpretation_title=QLabel('Atuação e entonação por trecho · BVI 3.1')
+        interpretation_title.setStyleSheet('color:#ff9c42;font-weight:800;font-size:13px;')
+        layout.addWidget(interpretation_title)
+        self.interpretation_mode=QComboBox()
+        self.interpretation_mode.addItem('Desativada · preservar síntese original','off')
+        self.interpretation_mode.addItem('Automática · interpretar por trecho','automatic')
+        self.interpretation_mode.addItem('Manual · estilo escolhido','manual')
+        self.interpretation_mode.setToolTip(
+            'Automática interpreta unidades do roteiro; Manual aplica o estilo global ou às seleções. '
+            'Desativada ignora o planejador BVI 3.1. Curvas de pitch são mantidas somente quando '
+            'o efeito real passa pela sonda e pela medição acústica.')
+        layout.addWidget(self.interpretation_mode)
+        self.narration_style=QComboBox()
+        self._narration_styles=(
+            ('Neutro','neutral'),('Alegria','joy'),('Euforia','euphoria'),
+            ('Humor','humor'),('Suspense','suspense'),('Medo','fear'),
+            ('Tristeza','sadness'),('Raiva','anger'),('Surpresa','surprise'),
+            ('Sarcasmo','sarcasm'),('Autoridade','authority'),
+            ('Serenidade','serenity'),('Documental','documentary'),
+            ('Educativo','educational'))
+        for label,value in self._narration_styles:
+            self.narration_style.addItem(label,value)
+        layout.addWidget(self.narration_style)
+        self._bvi31_directives=[]
+        self._bvi31_script_hash=''
+        self.acting_selection_hint=QLabel(
+            'No modo manual, selecione uma ou mais frases no roteiro para atribuir estilos por trecho. '
+            'Qualquer edição do texto invalida as seleções salvas.')
+        self.acting_selection_hint.setWordWrap(True)
+        self.acting_selection_hint.setStyleSheet('color:#8b9db3;font-size:11px;')
+        layout.addWidget(self.acting_selection_hint)
+        directive_row=QHBoxLayout()
+        self.acting_directive_style=QComboBox()
+        for label,value in self._narration_styles:
+            self.acting_directive_style.addItem(label,value)
+        self.acting_directive_act=QComboBox()
+        self.acting_directive_act.addItem('Ato automático','')
+        for label,value in (
+            ('Afirmação','statement'),('Pergunta sim/não','yes_no_question'),
+            ('Pergunta aberta','wh_question'),('Pedido','request'),
+            ('Continuação','continuation'),('Revelação','revelation'),
+            ('Enumeração','enumeration'),('Exclamação','exclamation'),
+            ('Aviso','warning'),('Celebração','celebration'),
+            ('Conforto','comfort'),('Persuasão','persuasion'),('Retórica','rhetorical')):
+            self.acting_directive_act.addItem(label,value)
+        self.acting_add_directive=QPushButton('Aplicar à seleção')
+        self.acting_add_directive.clicked.connect(self._add_acting_directive)
+        self.acting_clear_directives=QPushButton('Limpar')
+        self.acting_clear_directives.clicked.connect(self._clear_acting_directives)
+        directive_row.addWidget(self.acting_directive_style,2)
+        directive_row.addWidget(self.acting_directive_act,2)
+        directive_row.addWidget(self.acting_add_directive,2)
+        directive_row.addWidget(self.acting_clear_directives,1)
+        layout.addLayout(directive_row)
+        self.acting_directive_summary=QLabel('Nenhuma atuação manual por trecho.')
+        self.acting_directive_summary.setWordWrap(True)
+        layout.addWidget(self.acting_directive_summary)
+        self.emotion_intensity=QSlider(Qt.Orientation.Horizontal)
+        self.emotion_intensity.setRange(0,100)
+        self.emotion_intensity.setValue(50)
+        self.emotion_intensity_label=QLabel('Intensidade emocional · 50%')
+        self.emotion_intensity.valueChanged.connect(lambda value:
+            self.emotion_intensity_label.setText(f'Intensidade emocional · {value}%'))
+        layout.addWidget(self.emotion_intensity_label)
+        layout.addWidget(self.emotion_intensity)
+        self.fidelity_priority=QSlider(Qt.Orientation.Horizontal)
+        self.fidelity_priority.setRange(0,100)
+        self.fidelity_priority.setValue(100)
+        self.fidelity_priority_label=QLabel('Prioridade de fidelidade · 100%')
+        self.fidelity_priority.valueChanged.connect(lambda value:
+            self.fidelity_priority_label.setText(f'Prioridade de fidelidade · {value}%'))
+        layout.addWidget(self.fidelity_priority_label)
+        layout.addWidget(self.fidelity_priority)
+        emotional_source_row=QHBoxLayout()
+        self.emotion_profile_button=QPushButton('Selecionar amostra emocional…')
+        self.emotion_profile_button.clicked.connect(self._select_emotion_profile)
+        self.emotion_profile_label=QLabel('Nenhuma amostra emocional selecionada')
+        self.emotion_profile_label.setWordWrap(True)
+        emotional_source_row.addWidget(self.emotion_profile_button)
+        layout.addLayout(emotional_source_row)
+        layout.addWidget(self.emotion_profile_label)
+        self.emotion_profile_authorized=QCheckBox(
+            'Confirmo que a amostra é da mesma voz autorizada')
+        self.emotion_profile_authorized.setToolTip(
+            'O perfil emocional é extraído localmente com o encoder Pure C já instalado. '
+            'A amostra não é enviada a serviços externos e precisa ser da mesma pessoa '
+            'cuja voz foi selecionada acima.')
+        layout.addWidget(self.emotion_profile_authorized)
+        self.adaptive_mastering=QCheckBox('Masterização adaptativa · −16 LUFS / −1 dBTP')
+        self.adaptive_mastering.setToolTip(
+            'Executa medição e normalização loudnorm em duas passagens. '
+            'O WAV bruto permanece preservado.')
+        layout.addWidget(self.adaptive_mastering)
+        self.auto_studio_enabled=QCheckBox('Tratamento automático de voz · Auto Studio')
+        self.auto_studio_enabled.setToolTip(
+            'Após a atuação e montagem BVI 3.1, analisa uma única vez o WAV completo. '
+            'Pode reduzir ruído apenas quando encontra evidência acústica suficiente, '
+            'suavizar descontinuidades seguras e substituir a masterização antiga. '
+            'O WAV BVI 3.1 original permanece disponível; sem evidência, o tratamento é ignorado. '
+            'Para usar lacunas acústicas confirmadas por palavras, habilite a verificação Parakeet abaixo. '
+            'Só atua quando a atuação BVI 3.1 está habilitada.')
+        self.auto_studio_enabled.setChecked(True)
+        self.hiss_mode = QComboBox()
+        for label, value in HISS_OPTIONS:
+            self.hiss_mode.addItem(label, value)
+        self.hiss_mode.setToolTip(
+            'Atenua somente um fundo agudo estacionário que o analisador consegue medir. '
+            'Este modo é alternativo ao redutor do Auto Studio; não trata sibilância ou '
+            'artefatos de fala como chiado.')
+        layout.addWidget(self.auto_studio_enabled)
+        layout.addWidget(self.hiss_mode)
+        self.auto_studio_enabled.toggled.connect(self._refresh_hiss_control)
+        self.hiss_mode.currentIndexChanged.connect(self._schedule_preferences_save)
+        self.auto_studio_version=QComboBox()
+        self.auto_studio_version.addItem('BVI 3.3 · qualidade adaptativa', '3.3')
+        self.auto_studio_version.addItem('BVI 3.2 · versão anterior', '3.2')
+        self.auto_studio_version.setToolTip(
+            'BVI 3.3 substitui o tratamento final BVI 3.2; não empilha os dois. '
+            'BVI 3.2 permanece disponível como retorno. Se uma análise BVI 3.3 '
+            'pedir revisão, o áudio BVI 3.1 é preservado.')
+        layout.addWidget(self.auto_studio_version)
+        self.auto_studio_verify_content=QCheckBox('Conferir conteúdo com Parakeet (mais lento)')
+        self.auto_studio_verify_content.setToolTip(
+            'Executa o Parakeet TDT v3 local uma vez no áudio antes e uma vez depois do '
+            'tratamento, mantendo o mesmo modelo carregado. Usa timestamps reais para '
+            'proteger palavras e recusa uma saída que introduza divergência reconhecida. '
+            'Sem esta opção, o tratamento permanece explicitamente não verificado por ASR.')
+        self.auto_studio_verify_content.setEnabled(self.auto_studio_enabled.isChecked())
+        self.auto_studio_enabled.toggled.connect(self.auto_studio_verify_content.setEnabled)
+        layout.addWidget(self.auto_studio_verify_content)
+        self.auto_correct_errors=QCheckBox('Verificar e corrigir omissões graves (Parakeet)')
+        self.auto_correct_errors.setToolTip(
+            'Após gerar uma narração segmentada, verifica uma vez com o Parakeet local. '
+            'Só tenta regenerar um trecho com omissões substanciais e timestamps confiáveis; '
+            'divergências ambíguas ficam para revisão. Pode aumentar o tempo de processamento.')
+        layout.addWidget(self.auto_correct_errors)
+        self.voice_intelligence_status=QLabel(
+            'Condicionamento emocional neural depende de perfil ou vetor compatível; '
+            'na ausência, o sistema usa apenas os ajustes acústicos suportados.')
+        self.voice_intelligence_status.setWordWrap(True)
+        self.voice_intelligence_status.setStyleSheet('color:#8b9db3;font-size:11px;')
+        layout.addWidget(self.voice_intelligence_status)
         self.transcribe_reference=QPushButton('Transcrever referência (Parakeet local)')
         self.transcribe_reference.setToolTip(
             'Transcreve a janela vocal selecionada com o Parakeet TDT v3 ONNX INT8 local. '
             'Revise e corrija o texto antes de usá-lo na clonagem PT-BR.')
         self.transcribe_reference.clicked.connect(self._transcribe_reference)
         layout.addWidget(self.transcribe_reference)
+        self.pronunciation_dictionary=QPushButton('Dicionário de pronúncia PT-BR…')
+        self.pronunciation_dictionary.setToolTip(
+            'Cadastre nomes e termos próprios desta referência vocal. As regras '
+            'só alteram a cópia enviada ao sintetizador; roteiro e legendas ficam intactos.')
+        self.pronunciation_dictionary.clicked.connect(self._edit_pronunciation_dictionary)
+        layout.addWidget(self.pronunciation_dictionary)
+        self._responsive_buttons.append((self.pronunciation_dictionary,
+            'Dicionário de pronúncia PT-BR','Pronúncia PT-BR'))
         self._responsive_buttons.append((self.transcribe_reference,
             'Transcrever referência','Transcrever referência'))
         self.install_qwen = QPushButton('⬇ Preparar Qwen3 local (download explícito)')
@@ -218,7 +455,7 @@ class NarrationPanel(QScrollArea):
         self._qwen_install_timer=QTimer(self)
         self._qwen_install_timer.setInterval(1000)
         self._qwen_install_timer.timeout.connect(self._poll_qwen_install)
-        self.license_note = QLabel('Qwen3-TTS Base · clonagem local a partir de referência autorizada.')
+        self.license_note = QLabel('Qwen3-TTS Base não inclui vozes pré-gravadas: crie ou importe um perfil autorizado neste computador. Perfis privados não são distribuídos pelo instalador.')
         self.license_note.setWordWrap(True)
         self.license_note.setStyleSheet('color:#8b9db3;font-size:11px;')
         self.license_note.setOpenExternalLinks(True)
@@ -371,6 +608,12 @@ class NarrationPanel(QScrollArea):
         self.generate_file = QPushButton('♬ Gerar só o WAV')
         self.generate_file.clicked.connect(lambda: self._generate(False))
         layout.addWidget(self.generate_file)
+        self.voice_rehearsal = QPushButton('◎ Ensaio contra referência')
+        self.voice_rehearsal.setToolTip(
+            'Gera e avalia trechos localmente com Qwen Base ICL. A gravação original é somente leitura; '
+            'a reprodução e o salvamento final exigem ação explícita.')
+        self.voice_rehearsal.clicked.connect(self._open_voice_rehearsal)
+        layout.addWidget(self.voice_rehearsal)
         self.add_last = QPushButton('＋ Adicionar última narração à timeline')
         self.add_last.setEnabled(False)
         self.add_last.clicked.connect(self._add_last_to_timeline)
@@ -379,6 +622,33 @@ class NarrationPanel(QScrollArea):
         self.listen.setEnabled(False)
         self.listen.clicked.connect(self._listen)
         layout.addWidget(self.listen)
+        self.regenerate_segment=QPushButton('↻ Regenerar um trecho da narração longa')
+        self.regenerate_segment.setEnabled(False)
+        self.regenerate_segment.setToolTip(
+            'Refaz somente um trecho com o mesmo texto e perfil, preserva as demais amostras e cria um WAV novo.')
+        self.regenerate_segment.clicked.connect(self._regenerate_segment)
+        layout.addWidget(self.regenerate_segment)
+        self.verify_last=QPushButton('✓ Verificar texto com Parakeet local')
+        self.verify_last.setEnabled(False)
+        self.verify_last.setToolTip(
+            'Transcreve o WAV gerado com Parakeet TDT v3 ONNX INT8/CPU e compara '
+            'o texto falado. É opcional e não avalia identidade vocal.')
+        self.verify_last.clicked.connect(self._verify_last)
+        layout.addWidget(self.verify_last)
+        self.compare_identity = QPushButton('◉ Comparar identidade vocal · experimental')
+        self.compare_identity.setEnabled(False)
+        self.compare_identity.setToolTip(
+            'Extrai x-vectors Qwen da referência e do WAV gerado. É uma verificação '
+            'manual e mais lenta; pode reiniciar o servidor uma vez por perfil. '
+            'O BVI 3.4 acrescenta características espectrais locais; uma comparação '
+            'não calibra fidelidade, não decide aprovação e não substitui a audição.')
+        self.compare_identity.clicked.connect(self._compare_identity)
+        layout.addWidget(self.compare_identity)
+        self.fidelity_status=QLabel(
+            'BVI 3.4 · diagnóstico somente leitura · calibração pendente')
+        self.fidelity_status.setWordWrap(True)
+        self.fidelity_status.setStyleSheet('color:#8b9db3;font-size:11px;')
+        layout.addWidget(self.fidelity_status)
         self.listen_previous=QPushButton('♫ Ouvir geração anterior')
         self.listen_previous.setEnabled(False)
         self.listen_previous.clicked.connect(self._listen_previous)
@@ -390,8 +660,12 @@ class NarrationPanel(QScrollArea):
             (self.install_qwen,'⬇ Preparar Qwen3 local','⬇ Preparar Qwen3'),
             (self.insert,'▶ Gerar e adicionar na timeline','▶ Gerar na timeline'),
             (self.generate_file,'♬ Gerar somente o WAV','♬ Gerar WAV'),
+            (self.voice_rehearsal,'◎ Ensaio contra referência','◎ Ensaio vocal'),
             (self.add_last,'＋ Adicionar última narração à timeline','＋ Adicionar WAV'),
             (self.listen,'♫ Ouvir a última narração','♫ Ouvir narração'),
+            (self.regenerate_segment,'↻ Regenerar um trecho da narração longa','↻ Regenerar trecho'),
+            (self.verify_last,'✓ Verificar texto com Parakeet local','✓ Verificar com Parakeet'),
+            (self.compare_identity,'◉ Comparar identidade vocal · experimental','◉ Comparar identidade'),
             (self.listen_previous,'♫ Ouvir geração anterior','♫ Ouvir anterior'),
         ])
         self.status = QLabel('O Qwen3 Base é carregado uma vez e mantido aquecido durante a sessão do editor.')
@@ -440,6 +714,20 @@ class NarrationPanel(QScrollArea):
         self.reference_text.textChanged.connect(self._reference_text_edited)
         self.reference_text_reviewed.toggled.connect(self._reference_review_toggled)
         self.reference_text_reviewed.toggled.connect(self._refresh_clone_guidance)
+        self.voice.currentIndexChanged.connect(self._clear_emotion_profile_authorization)
+        self.voice.currentIndexChanged.connect(self._hybrid_identity_changed)
+        self.sample_path.textChanged.connect(self._clear_emotion_profile_authorization)
+        for widget in (self.interpretation_mode,self.narration_style):
+            widget.currentIndexChanged.connect(self._schedule_preferences_save)
+        self.interpretation_mode.currentIndexChanged.connect(self._update_acting_controls)
+        self.text.textChanged.connect(self._invalidate_acting_directives)
+        for slider in (self.emotion_intensity,self.fidelity_priority):
+            slider.valueChanged.connect(self._schedule_preferences_save)
+        self.adaptive_mastering.toggled.connect(self._schedule_preferences_save)
+        self.auto_studio_enabled.toggled.connect(self._schedule_preferences_save)
+        self.auto_studio_version.currentIndexChanged.connect(self._schedule_preferences_save)
+        self.auto_studio_verify_content.toggled.connect(self._schedule_preferences_save)
+        self.auto_correct_errors.toggled.connect(self._schedule_preferences_save)
         self.sample_path.textChanged.connect(self._reference_audio_changed)
         self.sample_path.textChanged.connect(self._refresh_clone_guidance)
         self.language.currentIndexChanged.connect(self._refresh_clone_guidance)
@@ -451,9 +739,10 @@ class NarrationPanel(QScrollArea):
         self.quantize.toggled.connect(self._schedule_preferences_save)
         self.name.textChanged.connect(self._schedule_preferences_save)
         self._update_custom()
-        # The historical default was Pure C INT8, which omits ref_text. Keep
-        # existing fast profiles available, but use the full Base ICL path for
-        # the default PT-BR workflow and migrate incompatible saved defaults.
+        self._update_acting_controls()
+        # Pure C is the default only for a fresh preference set. Previously
+        # persisted engine choices remain untouched; Original is a deliberate
+        # manual option because it has the full audio+transcript path.
         self._ensure_ptbr_clone_backend()
         self.set_clip(None)
         self._make_controls_responsive()
@@ -737,15 +1026,22 @@ class NarrationPanel(QScrollArea):
         if language_index>=0:self.language.setCurrentIndex(language_index)
         if not self._voice_profile_id(voice):
             self.sample_path.setText(str(settings.value('narration/sample_path','')))
-        engine=str(settings.value('narration/clone_engine','qwen3-tts-local'))
+        default_engine=('qwen3-tts-purec-mixed'
+                        if self.clone_engine.findData('qwen3-tts-purec-mixed')>=0
+                        else '__select_engine__')
+        engine=str(settings.value('narration/clone_engine',default_engine))
         index=self.clone_engine.findData(engine)
-        if index<0:index=self.clone_engine.findData('qwen3-tts-local')
+        if index<0:index=self.clone_engine.findData('__select_engine__')
         if index>=0:self.clone_engine.setCurrentIndex(index)
         try:thread_count=int(settings.value('narration/purec_threads',6))
         except (TypeError,ValueError):thread_count=6
         thread_index=self.purec_threads.findData(thread_count)
         if thread_index<0:thread_index=self.purec_threads.findData(6)
         if thread_index>=0:self.purec_threads.setCurrentIndex(thread_index)
+        sampling=str(settings.value('narration/sampling_profile','steady'))
+        sampling_index=self.sampling_profile.findData(sampling)
+        if sampling_index<0:sampling_index=0
+        self.sampling_profile.setCurrentIndex(sampling_index)
         self.reference_text.setText(str(settings.value('narration/reference_text','')))
         # An unprofiled reference has no durable proof that this transcript was
         # checked against the selected audio. Require confirmation per session.
@@ -753,21 +1049,49 @@ class NarrationPanel(QScrollArea):
         self.text.setPlainText(str(settings.value('narration/draft','')))
         self.name.setText(str(settings.value('narration/title','Narração')))
         self.quantize.setChecked(bool(settings.value('narration/quantize',False,type=bool)))
+        mode=str(settings.value('narration/interpretation_mode','off'))
+        index=self.interpretation_mode.findData(mode)
+        if index>=0:self.interpretation_mode.setCurrentIndex(index)
+        style=str(settings.value('narration/style','neutral'))
+        index=self.narration_style.findData(style)
+        if index>=0:self.narration_style.setCurrentIndex(index)
+        try:
+            self.emotion_intensity.setValue(max(0,min(100,int(
+                settings.value('narration/emotion_intensity',50)))))
+            self.fidelity_priority.setValue(max(0,min(100,int(
+                settings.value('narration/fidelity_priority',100)))))
+        except (TypeError,ValueError):
+            self.emotion_intensity.setValue(50);self.fidelity_priority.setValue(100)
+        self.adaptive_mastering.setChecked(bool(
+            settings.value('narration/adaptive_mastering',False,type=bool)))
+        self.auto_studio_enabled.setChecked(bool(
+            settings.value('narration/auto_studio_enabled',True,type=bool)))
+        auto_version=str(settings.value('narration/auto_studio_version','3.3'))
+        auto_index=self.auto_studio_version.findData(auto_version)
+        if auto_index>=0:self.auto_studio_version.setCurrentIndex(auto_index)
+        self.auto_studio_verify_content.setChecked(bool(
+            settings.value('narration/auto_studio_verify_content',False,type=bool)))
+        hiss_index=self.hiss_mode.findData(settings.value('narration/hiss_mode','off'))
+        self.hiss_mode.setCurrentIndex(max(0,hiss_index))
+        self._refresh_hiss_control()
+        self.auto_correct_errors.setChecked(bool(
+            settings.value('narration/auto_correct_errors',False,type=bool)))
 
     def _schedule_preferences_save(self,*_args):
         self._preferences_timer.start()
 
     def _ensure_ptbr_clone_backend(self,*_args):
-        """Keep PT-BR Pure C selectable; never silently switch the user's engine."""
+        """Report unsupported PT-BR backends without silently changing selection."""
         if self.language.currentData()!='portuguese':
             return
         engine=self.clone_engine.currentData()
         if engine in ('qwen3-tts-purec-mixed','qwen3-tts-purec-int8','qwen3-tts-local'):
             return
-        index=self.clone_engine.findData('qwen3-tts-local')
-        if index>=0:
-            self.clone_engine.setCurrentIndex(index)
-            self.status.setText('Este perfil ainda não foi validado para PT-BR; usando Original Qwen3 Base.')
+        if engine=='__select_engine__':
+            return
+        self.status.setText(
+            'Este motor ainda não foi validado para PT-BR. A seleção foi preservada; '
+            'a geração será bloqueada até escolher um motor compatível.')
 
     def _prewarm_selected_fast_profile(self,*_args):
         """Warm the Turbo model only after the user selects a saved voice/mode."""
@@ -788,8 +1112,9 @@ class NarrationPanel(QScrollArea):
                 'Preparando voz e motor local em segundo plano para acelerar a primeira narração...')
             thread_count=(self.purec_threads.currentData()
                           if engine=='qwen3-tts-purec-mixed' else None)
-            self.on_prepare_voice(reference,profile.get('reference_text',''),
-                                  profile.get('name',''),thread_count)
+            self._prepare_voice(reference,profile.get('reference_text',''),
+                                profile.get('name',''),thread_count,
+                                profile_id=profile_id)
         except (OSError,ValueError,KeyError):
             # Generation remains available and will surface its own detailed
             # error if the saved profile cannot be prepared.
@@ -802,10 +1127,25 @@ class NarrationPanel(QScrollArea):
         settings.setValue('narration/sample_path',self.sample_path.text())
         settings.setValue('narration/clone_engine',self.clone_engine.currentData())
         settings.setValue('narration/purec_threads',self.purec_threads.currentData() or 6)
+        settings.setValue('narration/sampling_profile',
+                          self.sampling_profile.currentData() or 'steady')
         settings.setValue('narration/reference_text',self.reference_text.text())
         settings.setValue('narration/draft',self.text.toPlainText())
         settings.setValue('narration/title',self.name.text())
         settings.setValue('narration/quantize',self.quantize.isChecked())
+        settings.setValue('narration/interpretation_mode',
+                          self.interpretation_mode.currentData() or 'off')
+        settings.setValue('narration/style',self.narration_style.currentData() or 'neutral')
+        settings.setValue('narration/emotion_intensity',self.emotion_intensity.value())
+        settings.setValue('narration/fidelity_priority',self.fidelity_priority.value())
+        settings.setValue('narration/adaptive_mastering',self.adaptive_mastering.isChecked())
+        settings.setValue('narration/auto_studio_enabled',self.auto_studio_enabled.isChecked())
+        settings.setValue('narration/auto_studio_version',
+                          self.auto_studio_version.currentData() or '3.3')
+        settings.setValue('narration/auto_studio_verify_content',
+                          self.auto_studio_verify_content.isChecked())
+        settings.setValue('narration/hiss_mode',self.hiss_mode.currentData() or 'off')
+        settings.setValue('narration/auto_correct_errors',self.auto_correct_errors.isChecked())
         settings.sync()
 
     def closeEvent(self,event):
@@ -864,11 +1204,48 @@ class NarrationPanel(QScrollArea):
         use_thread_choice=(custom and engine=='qwen3-tts-purec-mixed')
         self.purec_thread_label.setVisible(use_thread_choice)
         self.purec_threads.setVisible(use_thread_choice)
+        sampling_supported=(custom and engine in (
+            'qwen3-tts-local','qwen3-tts-purec-mixed','qwen3-tts-purec-int8'))
+        self.sampling_label.setVisible(sampling_supported)
+        self.sampling_profile.setVisible(sampling_supported)
+        self.hiss_mode.setVisible(bool(custom and engine in PUREC))
+        self._refresh_hiss_control()
+        hybrid_supported=bool(custom and engine=='qwen3-tts-local')
+        if not hybrid_supported:
+            self.hybrid_icl_enabled.setChecked(False)
+            self.hybrid_guide_profile.setCurrentIndex(0)
+            self.hybrid_guide_text.clear()
+            self.hybrid_guide_reviewed.setChecked(False)
+            self.hybrid_guide_same_speaker.setChecked(False)
+        else:
+            self._refresh_hybrid_guide_profiles()
+        self.hybrid_icl_enabled.setVisible(hybrid_supported)
+        hybrid_active=hybrid_supported and self.hybrid_icl_enabled.isChecked()
+        for widget in (self.hybrid_guide_profile,self.hybrid_guide_analyze,self.hybrid_guide_text,
+                       self.hybrid_guide_reviewed,self.hybrid_guide_same_speaker,
+                       self.hybrid_guide_window_note):
+            widget.setVisible(hybrid_active)
         self.reference_text.setVisible(qwen)
-        self.reference_text_reviewed.setVisible(
-            qwen and self.language.currentData()=='portuguese' and
-            engine=='qwen3-tts-local')
-        self.transcribe_reference.setVisible(qwen and self.language.currentData()=='portuguese')
+        use_emotion_reference = (qwen and engine in
+            ('qwen3-tts-purec-mixed','qwen3-tts-purec-int8'))
+        emotion_reference_supported=False
+        if use_emotion_reference:
+            try:
+                from berofel.services.qwen3_purec_tts import supports_emotion_by_example
+                emotion_reference_supported=supports_emotion_by_example()
+            except (OSError,RuntimeError,ValueError,ImportError):
+                emotion_reference_supported=False
+        self._emotion_reference_supported=emotion_reference_supported
+        self.use_emotional_reference.setVisible(
+            use_emotion_reference and emotion_reference_supported)
+        if use_emotion_reference and not emotion_reference_supported and \
+                self.use_emotional_reference.isChecked():
+            self.use_emotional_reference.setChecked(False)
+        self._update_emotional_reference_visibility()
+        self.transcribe_reference.setVisible(
+            qwen and (self.language.currentData()=='portuguese' or
+                      (use_emotion_reference and emotion_reference_supported and
+                       self.use_emotional_reference.isChecked())))
         self.update_voice_reference.setVisible(bool(profile_id) and qwen)
         self.install_qwen.setVisible(qwen and engine=='qwen3-tts-local')
         self.qwen_status.setVisible(qwen and bool(self.qwen_status.text()))
@@ -887,8 +1264,181 @@ class NarrationPanel(QScrollArea):
                 self.license_note.setText('Importe uma referência de voz autorizada para gerar com Qwen3-TTS Base.')
         else:
             self.license_note.setText('Qwen3-TTS Base usa áudio de referência e sua transcrição para clonagem local. A amostra não sai deste computador.')
+        self.license_note.setText(self.license_note.text() +
+            ' O modelo Base não inclui um catálogo de vozes; perfis autorizados são criados/importados neste computador e não vêm no instalador.')
         self._clone_engine_note=self.license_note.text()
         self._refresh_clone_guidance(engine)
+
+    def _refresh_hybrid_guide_profiles(self):
+        selected=str(self.hybrid_guide_profile.currentData() or '')
+        self.hybrid_guide_profile.blockSignals(True)
+        self.hybrid_guide_profile.clear()
+        self.hybrid_guide_profile.addItem('Selecione um perfil autorizado para a guia','')
+        try:
+            for item in self.voice_profiles.list_profiles():
+                if item.get('authorized') is True:
+                    self.hybrid_guide_profile.addItem(
+                        f"Guia local · {item.get('name','Perfil')}",str(item['id']))
+        except (OSError,ValueError,KeyError):
+            pass
+        index=self.hybrid_guide_profile.findData(selected)
+        self.hybrid_guide_profile.setCurrentIndex(max(index,0))
+        self.hybrid_guide_profile.blockSignals(False)
+
+    def _hybrid_guide_changed(self, _index=0):
+        self._hybrid_guide_window=None
+        profile_id=str(self.hybrid_guide_profile.currentData() or '')
+        if not profile_id:
+            self.hybrid_guide_text.clear()
+            self.hybrid_guide_reviewed.setChecked(False)
+            self.hybrid_guide_window_note.setText(
+                'A janela vocal será selecionada localmente na preparação do prompt.')
+            return
+        try:
+            profile=self.voice_profiles.get(profile_id)
+            self.hybrid_guide_text.setText(str(profile.get('reference_text') or ''))
+            identity_id=self._voice_profile_id(self.voice.currentData())
+            identity_language=''
+            if identity_id:
+                try:identity_language=str(self.voice_profiles.get(identity_id).get('language') or '')
+                except (OSError,ValueError,KeyError):pass
+            # Saved text is only a draft. This experiment requires a fresh
+            # explicit review of the exact guide text in this control.
+            self.hybrid_guide_reviewed.setChecked(False)
+            self.hybrid_guide_same_speaker.setChecked(False)
+            warning=('Confira que este perfil e o perfil de identidade são da mesma pessoa. '
+                     if identity_id!=profile_id else '')
+            if identity_language and identity_language!=str(profile.get('language') or ''):
+                warning+='Os idiomas dos perfis não coincidem. '
+            self.hybrid_guide_window_note.setText(
+                warning+f"Guia autorizada selecionada · {profile.get('language','unknown')}. "
+                'A janela útil será escolhida pelo analisador local durante a preparação; '
+                'informe somente a transcrição literal dessa janela. O status da geração '
+                'mostrará o intervalo efetivo.')
+        except (OSError,ValueError,KeyError) as exc:
+            self.hybrid_guide_text.clear()
+            self.hybrid_guide_reviewed.setChecked(False)
+            self.hybrid_guide_window_note.setText(f'Perfil-guia indisponível: {exc}')
+
+    def _analyze_hybrid_guide(self):
+        profile_id=str(self.hybrid_guide_profile.currentData() or '')
+        if not profile_id:
+            QMessageBox.information(self,'Guia ICL','Selecione primeiro um perfil-guia autorizado.')
+            return
+        try:
+            profile=self.voice_profiles.get(profile_id)
+            self._voice_reference_inspection_modes[
+                str(Path(profile['sample_path']).resolve())]='hybrid-guide'
+            self._start_voice_reference_inspection(profile['sample_path'],'hybrid-guide')
+            self.hybrid_guide_window_note.setText(
+                'Analisando a gravação localmente para selecionar a janela vocal…')
+        except (OSError,ValueError,KeyError) as exc:
+            QMessageBox.warning(self,'Guia ICL',str(exc))
+
+    def _hybrid_identity_changed(self, *_args):
+        if not self.hybrid_icl_enabled.isChecked():
+            return
+        self.hybrid_guide_same_speaker.setChecked(False)
+        self._hybrid_guide_changed()
+
+    def _update_emotional_reference_visibility(self, *_args):
+        """Refresh transcript-review visibility without clearing user approval."""
+        selected=self.voice.currentData()
+        custom=(selected=='__custom__' or bool(self._voice_profile_id(selected)))
+        engine=self.clone_engine.currentData()
+        purec=engine in ('qwen3-tts-purec-mixed','qwen3-tts-purec-int8')
+        original_ptbr=(engine=='qwen3-tts-local' and
+                       self.language.currentData()=='portuguese')
+        self.reference_text_reviewed.setVisible(
+            custom and (original_ptbr or
+                        (purec and getattr(self,'_emotion_reference_supported',False)
+                         and self.use_emotional_reference.isChecked())))
+        if purec:
+            self.transcribe_reference.setVisible(
+                custom and (self.language.currentData()=='portuguese' or
+                            (getattr(self,'_emotion_reference_supported',False) and
+                             self.use_emotional_reference.isChecked())))
+        self._refresh_clone_guidance()
+
+    def _refresh_hiss_control(self, *_):
+        engine = self.clone_engine.currentData()
+        supported = engine in PUREC
+        auto_studio = bool(self.auto_studio_enabled.isChecked())
+        self.hiss_mode.setVisible(bool(supported))
+        self.hiss_mode.setEnabled(bool(supported and not auto_studio))
+        if auto_studio:
+            self.hiss_mode.setToolTip(
+                'O Auto Studio escolhido já pode reduzir ruído. Desative-o para usar '
+                'este redutor alternativo sem empilhar tratamentos.')
+        else:
+            self.hiss_mode.setToolTip(
+                'Atenua somente um fundo agudo estacionário que o analisador consegue medir. '
+                'Não trata sibilância nem artefatos de fala como chiado.')
+
+    def _update_acting_controls(self, *_args):
+        manual = str(self.interpretation_mode.currentData() or 'off') == 'manual'
+        for widget in (self.acting_selection_hint, self.acting_directive_style,
+                       self.acting_directive_act, self.acting_add_directive,
+                       self.acting_clear_directives, self.acting_directive_summary):
+            widget.setVisible(manual)
+        self.acting_add_directive.setEnabled(manual)
+
+    def _invalidate_acting_directives(self):
+        if not self._bvi31_directives:
+            return
+        self._bvi31_directives.clear()
+        self._bvi31_script_hash=''
+        self.acting_directive_summary.setText(
+            'As seleções manuais foram removidas porque o roteiro mudou. Selecione os trechos novamente.')
+
+    def _clear_acting_directives(self):
+        self._bvi31_directives.clear()
+        self._bvi31_script_hash=''
+        self.acting_directive_summary.setText('Nenhuma atuação manual por trecho.')
+
+    def _add_acting_directive(self):
+        from berofel.services.voice_intelligence.bvi31.performance import Directive, valid_directive
+        from berofel.services.voice_intelligence.bvi31.performance import utf16_to_offset
+        text=self.text.toPlainText()
+        cursor=self.text.textCursor()
+        if not cursor.hasSelection():
+            QMessageBox.information(self,'Atuação por trecho',
+                'Selecione uma frase ou oração no roteiro antes de aplicar o estilo.')
+            return
+        try:
+            start=utf16_to_offset(text,cursor.selectionStart())
+            end=utf16_to_offset(text,cursor.selectionEnd())
+            style=str(self.acting_directive_style.currentData() or 'neutral')
+            style={'serenity':'calm','documentary':'documentary',
+                   'educational':'educational'}.get(style,style)
+            act=str(self.acting_directive_act.currentData() or '') or None
+            directive=Directive(start,end,style,
+                self.emotion_intensity.value()/100.0,act=act)
+            valid_directive(directive,text)
+            boundary_chars='.?!;:,\n'
+            partial_clause=((start > 0 and text[start - 1] not in boundary_chars and
+                             not text[start - 1].isspace()) or
+                            (end < len(text) and text[end] not in boundary_chars and
+                             not text[end].isspace()))
+            if partial_clause and QMessageBox.question(self,'Seleção dentro da oração',
+                    'A seleção parece começar ou terminar dentro de uma oração. '
+                    'A atuação pode perder contexto ou coarticulação. Aplicar mesmo assim?',
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            for prior in self._bvi31_directives:
+                if start < prior.end and end > prior.start:
+                    raise ValueError('A seleção se sobrepõe a uma atuação já marcada. Limpe ou ajuste o trecho.')
+        except (ValueError,TypeError) as exc:
+            QMessageBox.warning(self,'Atuação por trecho',str(exc))
+            return
+        self._bvi31_directives.append(directive)
+        self._bvi31_script_hash=hashlib.sha256(text.encode('utf-8')).hexdigest()
+        self._bvi31_directives.sort(key=lambda item:item.start)
+        self.acting_directive_summary.setText('\n'.join(
+            f'{i+1}. {item.style} · {item.act or "ato automático"} · '
+            f'“{text[item.start:item.end].strip()}”'
+            for i,item in enumerate(self._bvi31_directives)))
 
     def _refresh_clone_guidance(self,*args):
         """Keep the selected clone path and its real limitations visible in the UI."""
@@ -901,6 +1451,10 @@ class NarrationPanel(QScrollArea):
             notes.append('Português brasileiro: o Qwen3 Base recebe o idioma “Portuguese”, sem token separado de sotaque. A clonagem usa a voz e a pronúncia da gravação; uma referência em PT-BR é necessária e o resultado ainda deve ser conferido.')
         if engine in ('qwen3-tts-purec-int8','qwen3-tts-purec-mixed'):
             notes.append('Modo rápido Pure C: usa o x-vector extraído da gravação, ignora a transcrição e pode reduzir a fidelidade do sotaque/identidade. O texto ainda aparece aqui para referência, mas não é enviado como condicionamento. Confira a amostra antes de usar.')
+            if getattr(self,'use_emotional_reference',None) is not None and self.use_emotional_reference.isChecked():
+                notes.append('Transferência experimental por exemplo ativa: o Pure C recebe a própria gravação e sua transcrição revisada ao iniciar o servidor. O estilo fica aplicado a todas as falas dessa sessão; alternar para outro estilo reinicia o servidor e a saída ainda precisa ser avaliada auditivamente.')
+            elif not getattr(self,'_emotion_reference_supported',False):
+                notes.append('A referência de estilo experimental está indisponível: este executável Pure C não anunciou ou não confirmou `--emo-ref` + `--emo-ref-text` para WAV mono 24 kHz.')
         elif engine in ('qwen3-tts-native-q4','qwen3-tts-native-q4-balanced'):
             notes.append('Este backend ainda não foi validado para PT-BR. Use Original para condicionamento completo ou selecione Pure C conscientemente para o modo rápido por x-vector.')
         elif not self.reference_text.text().strip():
@@ -909,6 +1463,8 @@ class NarrationPanel(QScrollArea):
             notes.append('Original Qwen3-TTS Base envia o áudio e a transcrição literal da referência juntos (clonagem por contexto), preservando melhor a pronúncia e o estilo da amostra.')
             if not self._reference_transcript_is_reviewed():
                 notes.append('Confira o rascunho/transcrição exata da janela vocal e marque a confirmação antes de gerar; um erro no texto pode prejudicar a clonagem.')
+        if engine=='qwen3-tts-local' and getattr(self,'hybrid_icl_enabled',None) is not None and self.hybrid_icl_enabled.isChecked():
+            notes.append('ICL híbrido experimental: o embedding vem do perfil de identidade e os códigos/texto vêm da guia. O Qwen não garante essa combinação entre gravações; os códigos da guia ainda podem alterar timbre ou dicção. A comparação auditiva continua necessária.')
         if self.sample_path.text().strip():
             notes.append('A gravação será varrida por inteiro para localizar o trecho usado na clonagem; o modelo recebe somente uma janela curta.')
         text=base+('\n\n'+'\n'.join(notes) if notes else '')
@@ -961,8 +1517,14 @@ class NarrationPanel(QScrollArea):
 
     def _start_voice_reference_inspection(self,source,mode):
         resolved=str(Path(source).expanduser().resolve())
+        # A newly selected sample supersedes any still-running full-file scan.
+        for pending_source,pending in tuple(self._voice_reference_inspections.items()):
+            if pending_source!=resolved and pending.isRunning():
+                pending.cancel()
+                self._voice_reference_inspection_modes.pop(pending_source,None)
         existing=self._voice_reference_inspections.get(resolved)
-        if existing and existing.isRunning():
+        if (existing and existing.isRunning() and
+                not existing.cancel_event.is_set()):
             if mode=='report':self._voice_reference_inspection_modes[resolved]=mode
             return
         self._voice_reference_inspection_modes[resolved]=mode
@@ -971,10 +1533,19 @@ class NarrationPanel(QScrollArea):
         _VOICE_REFERENCE_THREADS.add(thread)
         thread.finished.connect(lambda task=thread:_VOICE_REFERENCE_THREADS.discard(task))
         thread.completed.connect(self._voice_reference_inspection_finished)
+        thread.cancelled.connect(self._voice_reference_inspection_cancelled)
         thread.start()
 
-    def _voice_reference_inspection_finished(self,source,report,error):
+    def _voice_reference_inspection_cancelled(self,task,source):
         resolved=str(Path(source).expanduser().resolve())
+        if self._voice_reference_inspections.get(resolved) is task:
+            self._voice_reference_inspections.pop(resolved,None)
+            self._voice_reference_inspection_modes.pop(resolved,None)
+
+    def _voice_reference_inspection_finished(self,task,source,report,error):
+        resolved=str(Path(source).expanduser().resolve())
+        if self._voice_reference_inspections.get(resolved) is not task:
+            return
         self._voice_reference_inspections.pop(resolved,None)
         mode=self._voice_reference_inspection_modes.pop(resolved,'')
         if error:
@@ -987,10 +1558,61 @@ class NarrationPanel(QScrollArea):
             self._voice_reference_quality_cache[key]=report
         except OSError:
             pass
+        self._update_selected_profile_reference_status(resolved,report)
+        if mode=='hybrid-guide':
+            selected_id=str(self.hybrid_guide_profile.currentData() or '')
+            try:
+                selected=self.voice_profiles.get(selected_id) if selected_id else None
+            except (OSError,ValueError,KeyError):selected=None
+            if not selected or Path(selected['sample_path']).resolve()!=Path(resolved).resolve():
+                return
+            from berofel.services.qwen_hybrid_icl import sha256_file
+            self._hybrid_guide_window={
+                'start':float(report.get('selected_start',0.0)),
+                'duration':float(report.get('duration',0.0)),
+                'sha256':sha256_file(resolved)}
+            warnings=[]
+            try:
+                from berofel.services.audio_reference import voice_reference_warnings
+                warnings=voice_reference_warnings(report)
+            except (ImportError,TypeError,ValueError):pass
+            self.hybrid_guide_window_note.setText(
+                f"Janela analisada: {self._hybrid_guide_window['start']:.2f}–"
+                f"{self._hybrid_guide_window['start']+self._hybrid_guide_window['duration']:.2f}s "
+                f"({self._hybrid_guide_window['duration']:.2f}s). "
+                + ('Amostra: '+'; '.join(warnings) if warnings else
+                   'Revise a transcrição para corresponder somente a esta janela.'))
+            return
         if str(Path(self.sample_path.text()).expanduser().resolve())!=resolved:return
         if mode=='report':self._show_voice_reference_report(report)
         elif mode=='warning' and key is not None:
             self._show_voice_reference_warning_once(key,report)
+
+    def _update_selected_profile_reference_status(self,resolved,report):
+        """Expose the existing cached reference measurement without blocking use."""
+        profile_id=self._voice_profile_id(self.voice.currentData())
+        if not profile_id:return
+        try:
+            profile=self.voice_profiles.get(profile_id)
+            if Path(profile['sample_path']).resolve()!=Path(resolved).resolve():return
+        except (OSError,ValueError,KeyError):
+            return
+        active=report.get('active_seconds')
+        if active is None and report.get('active_fraction') is not None:
+            active=float(report.get('duration',0))*float(report['active_fraction'])
+        audible=report.get('audible_signal_seconds')
+        measures=[float(value) for value in (active,audible) if value is not None]
+        if not measures:return
+        seconds=max(0.0,min(measures))
+        if seconds<3.0:
+            self.voice_intelligence_status.setText(
+                f"Perfil local mantido · cerca de {seconds:.1f} s de fala útil na "
+                "referência. É uma amostra curta para alta consistência; o perfil "
+                "continua utilizável e a aprovação da voz permanece manual.")
+        else:
+            self.voice_intelligence_status.setText(
+                f"Perfil local preparado · cerca de {seconds:.1f} s de fala útil "
+                "estimada. A naturalidade e a identidade ainda dependem de escuta.")
 
     def _show_voice_reference_warning(self,report):
         from berofel.services.audio_reference import voice_reference_warnings
@@ -1008,6 +1630,9 @@ class NarrationPanel(QScrollArea):
             f'{details}\n\nA gravação original será preservada; você pode escolher outra amostra.')
 
     def _show_voice_reference_report(self,report):
+        features=report.get('acoustic_features') or {}
+        pitch=report.get('pitch_features') or {}
+        spectral=report.get('spectral_features') or {}
         lines=[f'Duração do arquivo: {report.get("source_duration",report["duration"]):.2f} s',
                f'Trecho usado para condicionar a voz: {report["duration"]:.2f} s',
                f'Início do trecho escolhido: {report.get("selected_start",0):.2f} s',
@@ -1018,6 +1643,42 @@ class NarrationPanel(QScrollArea):
                f'Pico: {report["peak_dbfs"]:.1f} dBFS',
                f'Trecho quase silencioso: {report["silence_fraction"]:.0%}',
                f'Amostras saturadas: {report["clipped_fraction"]:.2%}']
+        if features:
+            lines.extend([
+                f'Crest factor: {features.get("crest_factor_db",0):.1f} dB',
+                f'ZCR mediana por quadro: {features.get("frame_zcr_p50",0) or 0:.3f}',
+                f'RMS p10/p50/p90: {features.get("frame_rms_dbfs_p10",0):.1f} / '
+                f'{features.get("frame_rms_dbfs_p50",0):.1f} / '
+                f'{features.get("frame_rms_dbfs_p90",0):.1f} dBFS',
+                'SNR: não estimado (sem trecho de ruído de referência confiável)'])
+        if pitch.get('status') == 'measured' and pitch.get('f0_median_hz') is not None:
+            lines.append(
+                f'F0 descritiva: mediana {pitch["f0_median_hz"]:.1f} Hz '
+                f'(p10–p90 {pitch["f0_p10_hz"]:.1f}–{pitch["f0_p90_hz"]:.1f} Hz); '
+                f'confiança YIN mediana {pitch["confidence_median"]:.2f}, '
+                f'{pitch["voiced_frame_count"]}/{pitch["sampled_frame_count"]} quadros vozeados')
+            lines.append('F0 descreve pitch nesta amostra; não identifica a pessoa nem comprova fidelidade da clonagem.')
+        elif pitch.get('status') == 'unvoiced_or_low_confidence':
+            lines.append('F0 não estimada com confiança suficiente; não foi tratada como pitch zero.')
+        elif pitch.get('status') == 'insufficient_voiced_coverage':
+            lines.append(
+                f'F0 não resumida: somente {pitch.get("voiced_frame_count",0)} quadros '
+                f'vozeados confiáveis de {pitch.get("sampled_frame_count",0)}; '
+                'grave uma referência com fala mais contínua para obter essa medida.')
+        if spectral.get('status')=='measured':
+            lines.append(
+                f'Espectro mediano: centroide {spectral["spectral_centroid_hz_p50"]:.0f} Hz; '
+                f'rolloff 85% {spectral["spectral_rolloff85_hz_p50"]:.0f} Hz; '
+                f'flatness {spectral["spectral_flatness_p50"]:.3f}')
+            mfcc=spectral.get('mfcc_median') or []
+            if mfcc:
+                lines.append('MFCCs medianos C0–C4: '+', '.join(f'{value:.1f}' for value in mfcc[:5]))
+            hnr=spectral.get('hnr_acf_proxy_db_p50')
+            if hnr is not None:
+                lines.append(f'Periodicidade ACF (proxy HNR não calibrado): {hnr:.1f} dB')
+            lines.append('Espectro/MFCC/periodicidade descrevem o sinal; não identificam locutor nem comprovam fidelidade do clone.')
+        elif spectral.get('status')=='unvoiced_or_low_energy':
+            lines.append('Análise espectral indisponível: trecho sem energia vocal suficiente.')
         if report['warnings']:
             lines.extend(['','Recomendações:',*('• '+item for item in report['warnings'])])
         else:
@@ -1036,6 +1697,28 @@ class NarrationPanel(QScrollArea):
         value=str(value or '')
         prefix='voice-profile:'
         return value[len(prefix):] if value.startswith(prefix) else ''
+
+    def _prepare_voice(self, reference, reference_text, name='', thread_count=None,
+                       *, profile_id=None):
+        """Call configured profile preparers with backward-compatible arguments."""
+        callback=self.on_prepare_voice
+        if callback is None:
+            return
+        try:
+            parameters=inspect.signature(callback).parameters
+            # Only an explicit parameter opts into this extra metadata; a
+            # generic **kwargs test double or third-party callback should see
+            # the historical call shape unchanged.
+            supports_metadata='profile_id' in parameters
+        except (TypeError,ValueError):
+            supports_metadata=False
+        args=(reference,reference_text,name)
+        if thread_count is not None:
+            args+=(thread_count,)
+        if supports_metadata and profile_id:
+            callback(*args,profile_id=profile_id)
+        else:
+            callback(*args)
 
     def _append_voice_profile_items(self,select_data=None):
         selected=select_data if select_data is not None else self.voice.currentData()
@@ -1085,13 +1768,27 @@ class NarrationPanel(QScrollArea):
             profile=self.voice_profiles.create(name,source,self.language.currentData() or 'portuguese',
                                                reference_text,authorized=True,
                                                reference_text_reviewed=reviewed)
+            # Reuse the already completed inspection if this exact source
+            # revision was checked. Saving a profile must not trigger another
+            # full audio scan just to persist its descriptive measurements.
+            try:
+                source_path=Path(source).expanduser().resolve()
+                stat=source_path.stat()
+                cached_report=self._voice_reference_quality_cache.get(
+                    (str(source_path),stat.st_size,stat.st_mtime_ns))
+                if cached_report:
+                    self.voice_profiles.save_acoustic_fingerprint(
+                        profile['id'],cached_report)
+            except (OSError,ValueError,KeyError):
+                pass
             data=f'voice-profile:{profile["id"]}'
             self._append_voice_profile_items(data)
             self.multivoice_panel.refresh_profiles()
             self._update_custom()
             self.status.setText(f'Perfil “{profile["name"]}” salvo em pasta privada local. A amostra original foi preservada.')
             if self.on_prepare_voice:
-                self.on_prepare_voice(profile['sample_path'],reference_text,profile['name'])
+                self._prepare_voice(profile['sample_path'],reference_text,
+                                    profile['name'],profile_id=profile['id'])
         except (OSError,ValueError,KeyError) as exc:
             QMessageBox.warning(self,'Perfil de voz',str(exc))
 
@@ -1120,7 +1817,8 @@ class NarrationPanel(QScrollArea):
             self.status.setText(
                 f'Transcrição de “{profile["name"]}” atualizada. A gravação original foi preservada.')
             if self.on_prepare_voice and self.clone_engine.currentData()=='qwen3-tts-local':
-                self.on_prepare_voice(profile['sample_path'],profile['reference_text'],profile['name'])
+                self._prepare_voice(profile['sample_path'],profile['reference_text'],
+                                    profile['name'],profile_id=profile_id)
         except (OSError,ValueError,KeyError) as exc:
             QMessageBox.warning(self,'Perfil de voz',str(exc))
 
@@ -1225,6 +1923,20 @@ class NarrationPanel(QScrollArea):
 
     def _generate(self, add_to_timeline: bool):
         self._ensure_ptbr_clone_backend()
+        engine=self.clone_engine.currentData()
+        if engine in (None,'','__select_engine__'):
+            QMessageBox.information(
+                self,'Motor de narração',
+                'Escolha um motor de narração. Pure C é o caminho padrão quando está instalado; '
+                'Original Qwen3-TTS Base permanece disponível como escolha manual.')
+            return
+        if (self.sampling_profile.currentData() == 'natural' and
+                engine in ('qwen3-tts-native-q4','qwen3-tts-native-q4-balanced')):
+            QMessageBox.information(
+                self,'Amostragem do Qwen',
+                'Naturalidade experimental não está disponível no motor Q4 nativo. '
+                'Selecione “Padrão do Qwen” ou escolha Pure C/Original local.')
+            return
         selected_voice=self.voice.currentData()
         profile_id=self._voice_profile_id(selected_voice)
         custom = selected_voice == '__custom__' or bool(profile_id)
@@ -1252,28 +1964,114 @@ class NarrationPanel(QScrollArea):
         if not voice or not Path(voice).is_file():
             QMessageBox.warning(self,'Amostra de voz','Escolha uma gravação de referência válida antes de gerar.')
             return
-        engine=self.clone_engine.currentData() or 'qwen3-tts-local'
+        emotion_by_example=(engine in ('qwen3-tts-purec-mixed','qwen3-tts-purec-int8')
+                            and self.use_emotional_reference.isChecked())
+        hybrid_enabled=bool(engine=='qwen3-tts-local' and
+                             self.hybrid_icl_enabled.isChecked())
+        guide_profile=None
+        if hybrid_enabled:
+            guide_id=str(self.hybrid_guide_profile.currentData() or '')
+            if not guide_id:
+                QMessageBox.warning(self,'Guia ICL experimental',
+                    'Selecione um perfil vocal local autorizado para a guia de atuação.')
+                return
+            try:
+                guide_profile=self.voice_profiles.get(guide_id)
+            except (OSError,ValueError,KeyError) as exc:
+                QMessageBox.warning(self,'Guia ICL experimental',str(exc));return
         req = NarrationRequest(text=self.text.toPlainText(), voice=voice,
                                language=self.language.currentData(),
                                consent=custom and (profile_authorized or self.authorized.isChecked()),
                                quantize=self.quantize.isChecked(),
                                title=self.name.text().strip() or 'Narração',
                                engine=engine,
+                               hiss_mode=(self.hiss_mode.currentData() or 'off')
+                                   if engine in PUREC and not self.auto_studio_enabled.isChecked()
+                                   else 'off',
                                reference_text=(self.reference_text.text().strip()
-                                   if custom and engine not in (
-                                       'qwen3-tts-purec-mixed','qwen3-tts-purec-int8') else ''),
+                                   if custom and (engine not in (
+                                       'qwen3-tts-purec-mixed','qwen3-tts-purec-int8')
+                                       or emotion_by_example) else ''),
                                reference_text_reviewed=(
                                    self._reference_transcript_is_reviewed()
-                                   if engine=='qwen3-tts-local' else False),
+                                   if engine=='qwen3-tts-local' or emotion_by_example else False),
                                thread_count=(self.purec_threads.currentData()
-                                             if engine=='qwen3-tts-purec-mixed' else None))
+                                             if engine=='qwen3-tts-purec-mixed' else None),
+                               sampling_profile=str(self.sampling_profile.currentData() or 'steady'),
+                               emotion_by_example=emotion_by_example,
+                               interpretation_mode=str(self.interpretation_mode.currentData() or 'off'),
+                               style=str(self.narration_style.currentData() or 'neutral'),
+                               emotion_intensity=self.emotion_intensity.value(),
+                               fidelity_priority=self.fidelity_priority.value(),
+                               emotion_profile_path=getattr(self,'emotion_profile_path',''),
+                               emotion_profile_authorized=self.emotion_profile_authorized.isChecked(),
+                               adaptive_mastering=self.adaptive_mastering.isChecked(),
+                               auto_studio_enabled=self.auto_studio_enabled.isChecked(),
+                               auto_studio_version=str(self.auto_studio_version.currentData() or '3.3'),
+                               auto_studio_verify_content=self.auto_studio_verify_content.isChecked(),
+                               auto_correct_errors=self.auto_correct_errors.isChecked(),
+                               bvi31_enabled=(str(self.interpretation_mode.currentData() or 'off') != 'off'
+                                   and str(self.language.currentData() or '') == 'portuguese'),
+                               acting_directives=tuple(self._bvi31_directives),
+                               hybrid_icl_enabled=hybrid_enabled,
+                               acting_guide_profile_id=(str(guide_profile.get('id') or '')
+                                   if guide_profile else ''),
+                               acting_guide_path=(str(guide_profile.get('sample_path') or '')
+                                   if guide_profile else ''),
+                               acting_guide_text=(self.hybrid_guide_text.text()
+                                   if hybrid_enabled else ''),
+                               acting_guide_text_reviewed=(hybrid_enabled and
+                                   self.hybrid_guide_reviewed.isChecked()),
+                               acting_guide_authorized=(hybrid_enabled and
+                                   bool(guide_profile and guide_profile.get('authorized'))),
+                               acting_guide_same_speaker_confirmed=(hybrid_enabled and
+                                   self.hybrid_guide_same_speaker.isChecked()),
+                               acting_guide_language=(str(guide_profile.get('language') or '')
+                                   if guide_profile else ''),
+                               acting_guide_window_start=(self._hybrid_guide_window or {}).get('start'),
+                               acting_guide_window_duration=(self._hybrid_guide_window or {}).get('duration'),
+                               acting_guide_sha256=(self._hybrid_guide_window or {}).get('sha256',''))
         try:
             validate_clone_conditioning(req)
-        except ValueError as exc:
+        except (ValueError,PermissionError,FileNotFoundError) as exc:
             QMessageBox.warning(self,'Clonagem PT-BR',str(exc))
             return
         if self.on_generate:
             self.on_generate(req, add_to_timeline)
+
+    def _open_voice_rehearsal(self):
+        """Open the local ICL rehearsal without changing the ordinary TTS flow."""
+        selected = self.voice.currentData()
+        profile_id = self._voice_profile_id(selected)
+        profile = None
+        reference = ''
+        profile_name = ''
+        if profile_id:
+            try:
+                profile = self.voice_profiles.get(profile_id)
+                reference = str(profile.get('sample_path') or '')
+                profile_name = str(profile.get('name') or profile_id)
+            except (OSError, ValueError, KeyError) as exc:
+                QMessageBox.warning(self, 'Ensaio contra referência', str(exc))
+                return
+        elif selected == '__custom__':
+            reference = self.sample_path.text().strip()
+        if not reference:
+            QMessageBox.information(self, 'Ensaio contra referência',
+                'Selecione primeiro uma gravação local autorizada para o perfil de voz.')
+            return
+        try:
+            from .voice_rehearsal_dialog import VoiceRehearsalDialog
+            dialog = VoiceRehearsalDialog(self,
+                default_reference=reference,
+                default_transcript=self.reference_text.text().strip(),
+                consent=bool((profile and profile.get('authorized')) or self.authorized.isChecked()),
+                profile_label=profile_name,
+                sampling_profile=str(self.sampling_profile.currentData() or 'steady'))
+            dialog.exec()
+        except ImportError as exc:
+            QMessageBox.warning(self, 'Ensaio contra referência',
+                'A interface do ensaio não está disponível neste ambiente: ' + str(exc))
 
     def _transcribe_reference(self):
         source=self.sample_path.text().strip()
@@ -1288,6 +2086,23 @@ class NarrationPanel(QScrollArea):
         self.transcribe_reference.setDisabled(True)
         self.status.setText('Preparando transcrição local da janela vocal…')
         self.on_transcribe_reference(source)
+
+    def _select_emotion_profile(self):
+        source, _ = QFileDialog.getOpenFileName(
+            self, 'Selecionar gravação emocional da mesma voz', '',
+            'Áudio (*.wav *.mp3 *.flac *.ogg *.m4a)')
+        if not source:
+            return
+        self.emotion_profile_path=str(Path(source).expanduser().resolve())
+        self.emotion_profile_label.setText(Path(source).name)
+        self.emotion_profile_label.setToolTip(self.emotion_profile_path)
+        self.emotion_profile_authorized.setChecked(False)
+        self.voice_intelligence_status.setText(
+            'Amostra selecionada. Confirme que ela contém a mesma voz autorizada antes de gerar.')
+
+    def _clear_emotion_profile_authorization(self,*_args):
+        if getattr(self,'emotion_profile_authorized',None) is not None:
+            self.emotion_profile_authorized.setChecked(False)
 
     def set_reference_transcript(self,result:dict):
         """Place a local ASR draft into the editable field; user must review it."""
@@ -1345,13 +2160,30 @@ class NarrationPanel(QScrollArea):
     def busy(self, busy: bool):
         self.insert.setDisabled(busy)
         self.generate_file.setDisabled(busy)
+        self.verify_last.setDisabled(bool(busy) or not bool(self.last_spoken_text))
+        self.regenerate_segment.setDisabled(bool(busy) or not self._has_regenerable_segments())
+        self.set_identity_check_busy(bool(busy))
         if busy:
             self.status.setText('Qwen3-TTS em processo local isolado; o modelo é reutilizado durante esta sessão.')
 
     def set_result(self, path: str, duration: float, cache_hit: bool, engine: str='',
                    threads: int | None = None, title: str='',
-                   reference_window: dict | None=None, conditioning_mode: str=''):
+                   reference_window: dict | None=None, conditioning_mode: str='',
+                   source_text: str='', spoken_text: str='',
+                   voice_reference_path: str='', voice_consent: bool=False,
+                   request: NarrationRequest | None=None,
+                   narrative_interpretation: dict | None=None,
+                   bvi_result: dict | None=None):
         self.last_audio = path
+        self.last_segment_quality = None
+        self.last_interpretation_note = self._interpretation_note(narrative_interpretation)
+        self.last_bvi_note = self._bvi_result_note(bvi_result)
+        self.last_request = request
+        self.last_spoken_text = str(spoken_text or source_text or '')
+        self.last_engine = str(engine or '')
+        self.last_threads = threads
+        self.last_reference_path = str(voice_reference_path or '')
+        self.last_voice_consent = bool(voice_consent)
         self.last_duration = float(duration)
         self.last_title = str(title or Path(path).stem)
         mode={'qwen3-tts-local':'Original','qwen3-tts-native-q4':'Turbo · Q4 · 6 threads',
@@ -1363,9 +2195,31 @@ class NarrationPanel(QScrollArea):
             self.audio_history=self.audio_history[-8:]
         self.listen_previous.setEnabled(len(self.audio_history)>1)
         self.listen.setEnabled(True)
+        self.verify_last.setEnabled(bool(self.last_spoken_text))
+        self.compare_identity.setEnabled(
+            self.last_engine in ('qwen3-tts-purec-mixed','qwen3-tts-purec-int8') and
+            bool(self.last_voice_consent) and bool(self.last_reference_path) and
+            Path(self.last_reference_path).is_file() and Path(path).is_file())
         self.add_last.setEnabled(True)
+        self.regenerate_segment.setEnabled(self._has_regenerable_segments())
         reference_note=''
-        if engine=='qwen3-tts-local' and reference_window:
+        if conditioning_mode=='hybrid-icl-experimental':
+            guide_label='Guia autorizada'
+            if request is not None:
+                guide_id=getattr(request,'acting_guide_profile_id','')
+                if guide_id:
+                    try:guide_label=self.voice_profiles.get(guide_id).get('name') or guide_label
+                    except (OSError,ValueError,KeyError):pass
+            guide_range=(bvi_result or {}).get('hybrid_guide_window') or {}
+            range_note=(f" Janela efetiva: {float(guide_range.get('start',0)):.1f}–"
+                        f"{float(guide_range.get('start',0))+float(guide_range.get('duration',0)):.1f}s."
+                        if guide_range else '')
+            reference_note=(
+                '\nCondicionamento: ICL híbrido experimental confirmado pelo worker '
+                '(embedding de identidade + códigos/transcrição da guia; timbre da guia '
+                'ainda pode influenciar o resultado).'
+                + f' Perfil-guia: {guide_label}.' + range_note)
+        elif engine=='qwen3-tts-local' and reference_window:
             start=float(reference_window.get('start',0))
             end=start+float(reference_window.get('duration',0))
             method='áudio + transcrição' if conditioning_mode=='audio+transcript' else 'vetor de voz'
@@ -1374,7 +2228,413 @@ class NarrationPanel(QScrollArea):
             reference_note='\nEste backend usa apenas o vetor da voz e não utiliza a transcrição da referência.'
         self.status.setText(f'WAV pronto · {mode} ({duration:.1f}s). ' +
                             ('Reaproveitado do cache.' if cache_hit else 'Salvo no cache.') +
-                            reference_note+'\n' + str(Path(path)))
+                            reference_note+'\n' + str(Path(path)) +
+                            self.last_interpretation_note + self.last_bvi_note)
+
+    @staticmethod
+    def _interpretation_note(plan: dict | None) -> str:
+        """Summarize high-confidence text cues without claiming audio control."""
+        if not isinstance(plan, dict) or plan.get('method') != 'deterministic_pt_br_rules':
+            return ''
+        labels = {
+            'joy': 'alegria', 'sadness': 'tristeza', 'fear': 'medo',
+            'anger': 'raiva', 'surprise': 'surpresa', 'curiosity': 'curiosidade',
+            'confidence': 'tom explicativo', 'humor': 'humor',
+            'suspense': 'suspense', 'euphoria': 'euforia',
+            'sarcasm': 'sarcasmo', 'humorous': 'humor',
+            'documentary': 'documental',
+        }
+        counts = {}
+        for sentence in plan.get('sentences') or ():
+            if not isinstance(sentence, dict):
+                continue
+            style = str(sentence.get('style') or '')
+            if (style in {'suspense', 'euphoria', 'sarcasm', 'humorous', 'documentary'}
+                    and float(sentence.get('style_confidence') or 0) >= .60):
+                key = style
+            else:
+                emotion = str(sentence.get('emotion') or 'neutral')
+                if emotion == 'neutral' or float(sentence.get('confidence') or 0) < .65:
+                    continue
+                key = emotion
+            counts[key] = counts.get(key, 0) + 1
+        if counts:
+            summary = ', '.join(
+                f"{labels.get(key, key)}: {count} frase(s)"
+                for key, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))[:3])
+        else:
+            summary = 'nenhuma pista textual forte identificada'
+        return (f"\nLeitura consultiva do roteiro (heurística): {summary}. "
+                "Não é classificação emocional calibrada; o efeito aplicado aparece abaixo. "
+                "O runtime não aplica emoção ou prosódia por frase.")
+
+    @staticmethod
+    def _bvi_result_note(result: dict | None) -> str:
+        if not isinstance(result,dict):
+            return ''
+        conditioning=result.get('emotion_conditioning') or {}
+        mode=str(conditioning.get('mode') or '')
+        labels={
+            'neural_global_generic_direction':'condicionamento neural global por direção',
+            'neural_global_dedicated_profile':'condicionamento neural global por perfil da mesma voz',
+            'neutral':'neutro',
+            'neutral_fallback':'neural indisponível; usando fallback acústico',
+            'acoustic-dsp':'condicionamento neutro com DSP acústico BVI 3',
+        }
+        effective=labels.get(mode,str(result.get('conditioning_mode') or 'neutro'))
+        details=[f'Mecanismo efetivo: {effective}.']
+        if conditioning:
+            details.append(
+                f"Condicionamento · emoção {conditioning.get('emotion', 'neutral')}, "
+                f"intensidade solicitada {float(conditioning.get('requested_intensity', 0)):.0f}% / "
+                f"aplicada {float(conditioning.get('applied_intensity', 0)):.1f}%. "
+                f"Similaridade geométrica {float(conditioning.get('conditioning_cosine', 1)):.4f}; "
+                'isso não é uma medida perceptiva de fidelidade.')
+            if conditioning.get('reason'):
+                details.append(str(conditioning['reason']))
+        bvi3=result.get('bvi3_interpretation') or {}
+        if isinstance(bvi3,dict) and bvi3.get('version'):
+            style=str(bvi3.get('effective_style') or 'neutro')
+            scope=('perfil neural global por geração; emoção dinâmica por frase indisponível'
+                   if bvi3.get('neural_per_sentence_supported') is False else
+                   str(bvi3.get('conditioning_scope') or 'escopo não informado'))
+            details.append(f"BVI 3 · estilo planejado {style}; {scope}.")
+            audio=bvi3.get('audio') or {}
+            if audio:
+                status=str(audio.get('status') or 'indisponível')
+                if status=='segmented':
+                    segments=audio.get('segments') or []
+                    applied=sum(1 for item in segments if isinstance(item,dict) and
+                                item.get('status')=='applied')
+                    details.append(f'DSP BVI 3 aplicado em {applied}/{len(segments)} trecho(s); '
+                                   'sem alteração de duração.')
+                elif status=='applied':
+                    ops=', '.join(str(item.get('type')) for item in
+                                  audio.get('operations',[]) if isinstance(item,dict))
+                    details.append('DSP acústico BVI 3 aplicado' +
+                                   (f': {ops}.' if ops else '.'))
+                elif audio.get('reason'):
+                    details.append(f"DSP BVI 3 não aplicado: {audio['reason']}")
+        plan=result.get('bvi_prosody')
+        if isinstance(plan,dict) and plan.get('applied_operations'):
+            operations=', '.join(str(item) for item in plan['applied_operations'])
+            details.append(f'Ajustes aplicados: {operations}.')
+        if isinstance(plan,dict) and plan.get('speed_note') and 'tempo' not in (
+                plan.get('applied_operations') or []):
+            details.append(str(plan['speed_note']))
+        if isinstance(plan,dict) and plan.get('pitch_note') and 'pitch' not in (
+                plan.get('applied_operations') or []):
+            details.append(str(plan['pitch_note']))
+        if result.get('bvi_mastering'):
+            details.append('Masterização loudnorm medida em duas passagens concluída.')
+        auto_studio=(result.get('bvi33_auto_studio') or
+                     result.get('bvi32_auto_studio') or {})
+        if auto_studio:
+            auto_report=auto_studio.get('report') or {}
+            operations=auto_report.get('operations') or []
+            applied=[str(item.get('type')) for item in operations
+                     if isinstance(item,dict) and item.get('status')=='applied']
+            version='3.3' if result.get('bvi33_auto_studio') else '3.2'
+            details.append(f'BVI {version} Auto Studio · ' +
+                str(auto_studio.get('status') or 'sem status') +
+                (f"; operações: {', '.join(applied)}" if applied else '') +
+                (f"; ruído: {auto_report.get('noise_profile')}"
+                 if auto_report.get('noise_profile') else ''))
+            measured=next((item.get('noise_reduction_db') for item in operations
+                           if isinstance(item,dict) and item.get('noise_reduction_db') is not None),None)
+            if measured is not None:
+                details.append(f'Redução medida nas regiões candidatas: {float(measured):.1f} dB '
+                               '(não representa uma medida isolada do ruído durante fala).')
+            if auto_studio.get('cache_hit'):
+                details.append(f'BVI {version} reutilizou uma saída local íntegra do mesmo áudio/configuração.')
+            if version == '3.3':
+                details.append(('Identidade sem validação perceptiva; conteúdo Parakeet ' +
+                    ('revisado quanto a divergências novas.' if auto_report.get('content_verified') else
+                     'não verificado. Revisão auditiva permanece necessária.')))
+                before=auto_studio.get('parakeet_before') or {}
+                after=auto_studio.get('parakeet_after') or {}
+                if before or after:
+                    details.append('Parakeet · conteúdo antes: ' +
+                        str(before.get('status') or 'indisponível') +
+                        '; depois: ' + str(after.get('status') or 'indisponível') + '.')
+        hiss_report = result.get('hiss_report')
+        if isinstance(hiss_report, dict):
+            decisions = ', '.join(str(item.get('decisao'))
+                for item in hiss_report.get('canais', []) if isinstance(item, dict))
+            if hiss_report.get('status') == 'fallback':
+                details.append('Redutor de chiado indisponível; WAV original preservado: ' +
+                               str(hiss_report.get('reason') or 'falha sem detalhe.'))
+            else:
+                details.append(('Redutor de fundo agudo aplicado' if result.get('hiss_applied')
+                                else 'Redutor de fundo agudo sem alteração') +
+                               (f' · {decisions}' if decisions else '') + '.')
+        if result.get('bvi_postprocessing_warning'):
+            details.append(f'Pós-processamento não aplicado: {result["bvi_postprocessing_warning"]}')
+        correction=result.get('auto_correction') or {}
+        if correction:
+            status=str(correction.get('status') or 'unknown')
+            messages={
+                'accepted':'Um trecho foi regenerado e aceito após melhora confirmada pelo Parakeet.',
+                'pass':'Verificação Parakeet concluída; nenhum trecho exigiu regeneração.',
+                'review':'Verificação concluída; divergência mantida para revisão manual.',
+                'unavailable':'Correção automática indisponível; WAV original preservado.',
+                'cancelled':'Verificação/correção cancelada; WAV original preservado.',
+            }
+            details.append(messages.get(status,
+                f'Correção automática: {status}.'))
+            if correction.get('reason'):
+                details.append(str(correction['reason']))
+        raw=result.get('raw_path')
+        final=result.get('path')
+        if raw and final and str(raw)!=str(final):
+            details.append(f'WAV bruto preservado em: {raw}')
+        return '\n'+' '.join(details)
+
+    def _has_regenerable_segments(self) -> bool:
+        if not self.last_audio or not self.last_request:
+            return False
+        return Path(self.last_audio).with_suffix('.segments.json').is_file()
+
+    def _regenerate_segment(self):
+        if not self._has_regenerable_segments() or not self.on_regenerate_segment:
+            return
+        sidecar=Path(self.last_audio).with_suffix('.segments.json')
+        try:
+            manifest=json.loads(sidecar.read_text(encoding='utf-8'))
+            if manifest.get('schema_version')!=2 or not isinstance(manifest.get('segments'),list):
+                raise ValueError('Manifesto de trechos não compatível.')
+            segments=manifest['segments']
+            quality = self.last_segment_quality or {}
+            recommended = quality.get('recommended_segment_indexes', [])
+            segment_scores = {
+                int(item.get('segment_index', -1)): float(item.get('word_error_rate', 0.0))
+                for item in quality.get('segments', []) if isinstance(item, dict)
+            } if quality.get('available') else {}
+            choices=[
+                ((f"⚠ Ouvir · Trecho {int(item.get('index', position + 1))} · "
+                  f"WER estimado {segment_scores[position]:.0%} · ")
+                 if position in recommended and position in segment_scores else
+                 f"Trecho {int(item.get('index', position + 1))} · ") +
+                f"{float(item.get('start_seconds', 0)):.1f}–"
+                f"{float(item.get('end_seconds', 0)):.1f}s · "
+                f"{str(item.get('spoken_text', '')).strip()[:100]}"
+                for position,item in enumerate(segments)
+            ]
+            if len(choices)<2:
+                raise ValueError('A narração não possui divisões recuperáveis.')
+        except (OSError,ValueError,TypeError,KeyError) as exc:
+            QMessageBox.warning(self,'Regenerar trecho',str(exc))
+            return
+        selected,ok=QInputDialog.getItem(
+            self,'Regenerar trecho da narração',
+            'Escolha uma parte. A operação gera um WAV novo e preserva o original:',
+            choices,next((position for position in recommended
+                          if isinstance(position, int) and 0 <= position < len(choices)),0),False)
+        if ok and selected in choices:
+            self.regenerate_segment.setDisabled(True)
+            self.on_regenerate_segment(self.last_audio,self.last_request,
+                                       choices.index(selected))
+
+    def _verify_last(self):
+        if (self.last_audio and Path(self.last_audio).is_file() and
+                self.last_spoken_text and self.on_verify_last):
+            self.verify_last.setDisabled(True)
+            self.status.setText('Verificando o texto do WAV com Parakeet TDT v3 ONNX INT8/CPU…')
+            self.on_verify_last(self.last_audio, self.last_spoken_text)
+
+    def _compare_identity(self):
+        if (self.compare_identity.isEnabled() and self.on_compare_identity and
+                self.last_audio and self.last_reference_path):
+            self.compare_identity.setDisabled(True)
+            self.status.setText('Comparando x-vectors Qwen. Isso pode reiniciar o servidor; nenhuma reprodução será iniciada…')
+            self.on_compare_identity(
+                self.last_audio, self.last_reference_path, self.last_engine,
+                self.last_threads, self.last_voice_consent)
+
+    def set_identity_check_busy(self, busy: bool):
+        self.compare_identity.setDisabled(bool(busy) or not (
+            self.last_engine in ('qwen3-tts-purec-mixed','qwen3-tts-purec-int8') and
+            self.last_voice_consent and self.last_reference_path and
+            Path(self.last_reference_path).is_file() and
+            self.last_audio and Path(self.last_audio).is_file()))
+
+    def set_identity_result(self, result: dict):
+        score = float(result['cosine_similarity'])
+        diagnostic=result.get('bvi34_diagnostic') or {}
+        if diagnostic.get('status')=='identity_unverified':
+            ref_features=diagnostic.get('reference_features') or {}
+            out_features=diagnostic.get('output_features') or {}
+            self.fidelity_status.setText(
+                'BVI 3.4 · identidade não verificada; calibração pendente. '
+                f"Características espectrais locais calculadas: referência "
+                f"{ref_features.get('n',0)} quadros, saída {out_features.get('n',0)} quadros. "
+                'A comparação não altera áudio/perfil e não representa fidelidade perceptiva.')
+        else:
+            self.fidelity_status.setText(
+                'BVI 3.4 · diagnóstico indisponível; calibração permanece pendente. '
+                'A geração e o perfil não foram alterados.')
+        self.status.setText(
+            f"Similaridade heurística do x-vector Qwen: {score:.3f}. "
+            "Não calibrada: não é uma probabilidade nem comprova fidelidade da voz. "
+            "Confirme ouvindo a amostra e a narração. O servidor restaurou a voz selecionada.")
+
+    def _edit_pronunciation_dictionary(self):
+        selected = self.voice.currentData()
+        profile_id = self._voice_profile_id(selected)
+        if profile_id:
+            try:
+                reference = self.voice_profiles.get(profile_id)['sample_path']
+            except (OSError, ValueError, KeyError) as exc:
+                QMessageBox.warning(self, 'Dicionário de pronúncia', str(exc))
+                return
+        elif selected == '__custom__':
+            reference = self.sample_path.text().strip()
+        else:
+            reference = ''
+        if not reference or not Path(reference).is_file():
+            QMessageBox.information(self, 'Dicionário de pronúncia',
+                'Escolha uma amostra ou perfil local antes de editar as pronúncias.')
+            return
+        from berofel.services.voice_intelligence.pronunciation_dictionary import PronunciationDictionary
+        try:
+            dictionary = PronunciationDictionary(reference)
+            entries = dictionary.load()
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, 'Dicionário de pronúncia', str(exc))
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Pronúncia PT-BR desta voz')
+        dialog.resize(900, 420)
+        layout = QVBoxLayout(dialog)
+        help_text = QLabel(
+            'Ajustes locais por conteúdo da referência. A transcrição, o roteiro e as legendas não são alterados.')
+        help_text.setWordWrap(True)
+        layout.addWidget(help_text)
+        table = QTableWidget(0, 7, dialog)
+        table.setHorizontalHeaderLabels(['Termo original', 'Forma falada', 'Idioma',
+            'Fonética opcional', 'Contexto opcional', 'Diferenciar maiúsculas', 'Ativo'])
+        table.setAlternatingRowColors(True)
+        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(table)
+
+        def set_check(row, column, checked):
+            item = QTableWidgetItem()
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+            table.setItem(row, column, item)
+
+        def add_row(value=None):
+            value = value or {'original': '', 'spoken_form': '', 'language': 'pt-br',
+                              'phonetic_form': '', 'context': '',
+                              'case_sensitive': False, 'enabled': True}
+            row = table.rowCount()
+            table.insertRow(row)
+            for column, key in enumerate(('original', 'spoken_form', 'language',
+                                          'phonetic_form', 'context')):
+                table.setItem(row, column, QTableWidgetItem(str(value.get(key, ''))))
+            set_check(row, 5, value.get('case_sensitive') is True)
+            set_check(row, 6, value.get('enabled', True) is True)
+
+        for entry in entries:
+            add_row(entry)
+        actions = QHBoxLayout()
+        add_button = QPushButton('＋ Adicionar termo')
+        remove_button = QPushButton('− Remover selecionados')
+        actions.addWidget(add_button); actions.addWidget(remove_button)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+        add_button.clicked.connect(lambda: add_row())
+
+        def remove_selected():
+            for row in sorted({index.row() for index in table.selectionModel().selectedRows()}, reverse=True):
+                table.removeRow(row)
+        remove_button.clicked.connect(remove_selected)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save |
+                                   QDialogButtonBox.StandardButton.Cancel, parent=dialog)
+        layout.addWidget(buttons)
+        buttons.rejected.connect(dialog.reject)
+
+        def save_dictionary():
+            try:
+                rows = []
+                for row in range(table.rowCount()):
+                    text = [table.item(row, col).text().strip() if table.item(row, col) else ''
+                            for col in range(5)]
+                    rows.append({'original': text[0], 'spoken_form': text[1],
+                        'language': text[2] or 'pt-br', 'phonetic_form': text[3],
+                        'context': text[4],
+                        'case_sensitive': table.item(row, 5).checkState() == Qt.CheckState.Checked,
+                        'enabled': table.item(row, 6).checkState() == Qt.CheckState.Checked})
+                dictionary.save([row for row in rows if row['original'] or row['spoken_form']])
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(dialog, 'Dicionário de pronúncia', str(exc))
+                return
+            dialog.accept()
+        buttons.accepted.connect(save_dictionary)
+        dialog.exec()
+
+    def set_quality_check_busy(self, busy: bool):
+        self.verify_last.setDisabled(bool(busy) or not bool(self.last_spoken_text))
+
+    def set_quality_result(self, result: dict):
+        self.last_segment_quality = result.get('segment_quality') or None
+        wer = float(result.get('word_error_rate', 0.0)) * 100
+        cer = float(result.get('character_error_rate', 0.0)) * 100
+        recognized = str(result.get('recognized_text') or '').strip()
+        trailing = result.get('trailing_gap_seconds')
+        speech_rate = result.get('speech_rate') or {}
+        audio_warnings = result.get('audio_warnings') or []
+        audio_note = (f"\nÁudio: RMS {float(result.get('audio_rms_dbfs', 0)):.1f} dBFS · "
+                      f"pico {float(result.get('audio_peak_dbfs', 0)):.1f} dBFS · "
+                      f"clipping {float(result.get('audio_clipped_fraction', 0))*100:.2f}%.")
+        if result.get('verification_skipped_reason'):
+            audio_note += f"\n{result['verification_skipped_reason']}"
+        if audio_warnings:
+            audio_note += "\n" + " ".join(str(warning) for warning in audio_warnings)
+        wpm_wall = speech_rate.get('wpm_wall')
+        wpm_active = speech_rate.get('wpm_active')
+        if wpm_wall is not None and wpm_active is not None:
+            audio_note += (f"\nRitmo estimado pelos timestamps do Parakeet: "
+                           f"{float(wpm_wall):.0f} palavras/min no áudio · "
+                           f"{float(wpm_active):.0f} palavras/min em fala ativa "
+                           f"({int(speech_rate.get('word_count', 0))} palavras).")
+            gap_p50 = speech_rate.get('inter_word_gap_p50_seconds')
+            gap_p90 = speech_rate.get('inter_word_gap_p90_seconds')
+            if gap_p50 is not None and gap_p90 is not None:
+                audio_note += (f"\nLacunas aproximadas entre palavras (alinhamento, não silêncio confirmado): "
+                               f"p50 {float(gap_p50):.2f} s · p90 {float(gap_p90):.2f} s · "
+                               f">0,5 s: {int(speech_rate.get('gaps_at_least_0_5_seconds', 0))}.")
+        segment_quality = result.get('segment_quality') or {}
+        if segment_quality.get('available'):
+            by_index = {int(item.get('segment_index', -1)): item
+                        for item in segment_quality.get('segments', [])
+                        if isinstance(item, dict)}
+            flagged = [by_index[index] for index in
+                       segment_quality.get('recommended_segment_indexes', [])
+                       if index in by_index]
+            if flagged:
+                examples = '; '.join(
+                    f"{int(item['segment_index']) + 1} ({float(item['word_error_rate']):.0%})"
+                    for item in flagged[:4])
+                audio_note += (f"\nTrechos para ouvir segundo o alinhamento do Parakeet: {examples}. "
+                               "A verificação é heurística; use ‘Regenerar trecho’ somente após ouvir.")
+            else:
+                audio_note += "\nNenhum segmento apresentou divergência textual no alinhamento Parakeet disponível."
+        timing_note = (f'\nFim reconhecido em {result.get("last_recognized_word_end_seconds"):.2f} s; '
+                       f'intervalo restante {float(trailing):.2f} s. Confira o final ouvindo.'
+                       if result.get('review_ending') and trailing is not None and
+                       result.get('last_recognized_word_end_seconds') is not None else '')
+        if result.get('verification_skipped_reason'):
+            summary = "Integridade do WAV verificada; comparação textual não executada."
+        else:
+            summary = (f"Parakeet TDT v3 ONNX INT8/CPU · erro textual estimado: "
+                       f"WER {wer:.1f}% · CER {cer:.1f}%. Revisão humana recomendada; "
+                       "isso não mede fidelidade da identidade vocal.\n"
+                       f"Reconhecido: {recognized or '(nenhuma fala reconhecida)'}")
+        self.status.setText(f"{summary}{audio_note}{timing_note}"
+                            f"{self.last_interpretation_note}{self.last_bvi_note}")
 
     def _add_last_to_timeline(self):
         if self.last_audio and Path(self.last_audio).is_file() and self.on_add_last_to_timeline:

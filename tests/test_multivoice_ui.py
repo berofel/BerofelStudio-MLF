@@ -42,6 +42,14 @@ class MultiVoicePanelTests(unittest.TestCase):
         self.profile = self.manager.create('Teste UI', sample, 'portuguese', 'fala de referência',
                                            authorized=True)
         self.panel = MultiVoicePanel()
+        # The UI intentionally requires an explicit narration-engine choice.
+        # Keep these script-building tests independent from locally installed models.
+        engine_id = 'qwen3-tts-purec-int8'
+        engine_index = self.panel.engine.findData(engine_id)
+        if engine_index < 0:
+            self.panel.engine.addItem('Pure C INT8 test', engine_id)
+            engine_index = self.panel.engine.findData(engine_id)
+        self.panel.engine.setCurrentIndex(engine_index)
 
     def tearDown(self):
         self.panel.close()
@@ -59,6 +67,29 @@ class MultiVoicePanelTests(unittest.TestCase):
         self.assertIn(script.engine_id, {
             'qwen3-tts-purec-int8', 'qwen3-tts-purec-mixed',
             'qwen3-tts-native-q4', 'qwen3-tts-native-q4-balanced', 'qwen3-tts-local'})
+
+    def test_reading_and_sampling_controls_reach_script_and_hide_for_q4(self):
+        self.panel.assignments['V1'].setCurrentIndex(
+            self.panel.assignments['V1'].findData(self.profile['id']))
+        self.panel.script_text.setPlainText('[001 | V1]\nVocê voltou?')
+        self.panel.reading_mode.setCurrentIndex(self.panel.reading_mode.findData('continuous'))
+        self.panel.sampling.setCurrentIndex(self.panel.sampling.findData('natural'))
+        self.panel.hiss_mode.setCurrentIndex(self.panel.hiss_mode.findData('forte'))
+        script = self.panel.build_script()
+        self.assertEqual((script.reading_mode, script.sampling_profile), ('continuous', 'natural'))
+        self.assertEqual(script.hiss_mode, 'forte')
+        q4 = self.panel.engine.findData('qwen3-tts-native-q4')
+        if q4 < 0:
+            self.panel.engine.addItem('Q4 test', 'qwen3-tts-native-q4')
+            q4 = self.panel.engine.findData('qwen3-tts-native-q4')
+        self.panel.engine.setCurrentIndex(q4)
+        self.assertTrue(self.panel.reading_mode.isHidden())
+        self.assertTrue(self.panel.sampling.isHidden())
+        self.assertTrue(self.panel.hiss_mode.isHidden())
+
+    def test_script_editor_has_explicit_dark_theme_foreground(self):
+        self.assertEqual(self.panel.script_text.objectName(), 'multivoiceScriptEditor')
+        self.assertIn('color:#eef0f3', self.panel.script_text.styleSheet())
 
     def test_ptbr_profile_can_explicitly_keep_purec_speed_backend(self):
         purec = self.panel.engine.findData('qwen3-tts-purec-int8')
