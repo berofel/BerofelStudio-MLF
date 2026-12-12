@@ -49,6 +49,9 @@ from berofel.services.transcript_coverage import (record_coverage,has_coverage,w
 from berofel.services.clipper import analyze_clips as analyze_clip_candidates
 from berofel.ui.actions_panel import ActionsPanel, format_timecode
 from berofel.ui.clipper_dialog import ClipperDialog
+from berofel.ui.fx_actions import FxActions
+from berofel.core.fx import REGISTRY as FX_REGISTRY
+from berofel.services.fx_render import require_filters as require_fx_filters
 from berofel.services.export_multitrack import export_project, render_frame, render_source_frame
 from berofel.services.preview_pipeline import prepare_commands
 from berofel.ui.live_preview import LivePreview
@@ -805,7 +808,7 @@ class TranscriptDialog(QDialog):
         layout.addWidget(buttons)
 
 
-class MainWindow(QMainWindow):
+class MainWindow(QMainWindow,FxActions):
     def __init__(self):
         super().__init__()
         install_wheel_policy(QApplication.instance())
@@ -1008,7 +1011,11 @@ class MainWindow(QMainWindow):
         self.library.add_nav_button('narration','Narração','🎙',self.open_narration)
         self.library.add_nav_button('captions','Legendas','T',self.open_captions)
         self.library.add_nav_button('transitions','Transições','⇄',self.open_transitions)
+        self.library.add_nav_button('fx','FX','✦',self.open_fx)
         self.library.transition_requested.connect(self.make_transition)
+        self.library.fx.requested.connect(self.apply_fx)
+        self.library.fx.preview_requested.connect(self.preview_library_fx)
+        self.library.fx.vulkan.clicked.connect(self.enable_vulkan_fx)
         self.horizontal.addWidget(self.library)
 
         # Preview central: stream composto (FFmpeg + Qt); MP4 é só fallback.
@@ -1119,6 +1126,7 @@ class MainWindow(QMainWindow):
         self.side_tabs.addTab(self.captions_panel, 'Legendas')
         self.director_panel=DirectorPanel(self)
         self.side_tabs.addTab(self.director_panel,'Diretor')
+        self.install_fx_stack()
         self._apply_compact_tabs(self.width()<1180)
         self.narration_panel.setMinimumWidth(0)
         self.narration_panel.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Expanding)
@@ -1238,6 +1246,8 @@ class MainWindow(QMainWindow):
         self.timeline=TimelineWidget()
         self.timeline.selected_changed.connect(self.selection_changed)
         self.timeline.transition_dropped.connect(self._drop_transition)
+        self.timeline.transition_resized.connect(self._resize_fx_transition)
+        self.timeline.effect_dropped.connect(self.drop_effect)
         self.timeline.director_dropped.connect(self._drop_director_preset)
         self.timeline.seek_requested.connect(lambda at:self.seek_to(at,allow_beyond=True))
         queued=Qt.ConnectionType.QueuedConnection
@@ -2641,6 +2651,7 @@ class MainWindow(QMainWindow):
             self.timeline.set_project(self.project,selected)
         selected=self.timeline.view.selected_ids()
         self.selected_ids=selected
+        self.fx_context(selected)
         chosen=self.project.clip(selected[0]) if len(selected)==1 else None
         visual_selection=(chosen if chosen and chosen.kind in ('video','image','text') else None)
         self.preview_image.set_selection(visual_selection,self.project.width,self.project.height,
@@ -2831,6 +2842,7 @@ class MainWindow(QMainWindow):
 
     def selection_changed(self,ids):
         self.selected_ids=ids
+        self.fx_context(ids)
         selected_clip=self.project.clip(ids[0]) if len(ids)==1 else None
         if hasattr(self,'preview_image'):
             self.preview_image.set_selection(selected_clip,self.project.width,self.project.height,
@@ -2854,7 +2866,7 @@ class MainWindow(QMainWindow):
         if hasattr(self,'captions_panel'):
             self.captions_panel.set_context(self.project,ids)
         self._update_properties()
-        if ids:
+        if ids and self.side_tabs.currentWidget()!=self.fx_stack:
             self.side_tabs.setCurrentWidget(self.props_scroll)
             self.props_scroll.verticalScrollBar().setValue(0)
         if hasattr(self,'actions_panel'):
@@ -3221,7 +3233,10 @@ class MainWindow(QMainWindow):
             self._property_row('Propriedade animada',self.key_field_combo)
             self.ease_combo=QComboBox()
             for name,key in [('Linear','linear'),('Ease in','ease-in'),('Ease out','ease-out'),
-                             ('Suave','smooth'),('Bézier suave','bezier')]:
+                             ('Suave','smooth'),('Bézier suave','bezier'),
+                             ('Suave de 5º grau','smoother'),('Acelerar e desacelerar','ease-in-out'),
+                             ('Cúbica','cubic'),('Exponencial','exponential'),('Antecipação','back'),
+                             ('Rebote','bounce'),('Elástica','elastic')]:
                 self.ease_combo.addItem(name,key)
             self._property_row('Curva de animação',self.ease_combo)
             self.ease_combo.currentIndexChanged.connect(self._bezier_curve_visibility)
@@ -4194,8 +4209,20 @@ class MainWindow(QMainWindow):
     def _drop_transition(self,style,track_id,position,owner_id=''):
         owner=self.project.clip(owner_id) if owner_id else None
         suggested=owner.placed_transition.get('duration',.4) if owner else .4
-        duration,accepted=QInputDialog.getDouble(self,'Posicionar transição',
-            f'{TRANSITION_STYLES[style]} · duração em segundos',suggested,.05,10.,2)
+        preset=FX_REGISTRY.get(style)
+        if preset:
+            try:
+                require_fx_filters(preset)
+            except (ValueError,OSError) as exc:
+                self.statusBar().showMessage(str(exc),7000)
+                return
+        name=preset.name if preset else TRANSITION_STYLES[style]
+        prompt=(name+' · duração em segundos\nUsa o último quadro do clipe anterior, sem mover a timeline.'
+                if preset else name+' · duração em segundos')
+        if preset and preset.operation=='cut':
+            duration,accepted=.4,True
+        else:
+            duration,accepted=QInputDialog.getDouble(self,'Posicionar transição',prompt,suggested,.05,10.,2)
         if not accepted:
             return
         working=copy.deepcopy(self.project)
@@ -4210,7 +4237,25 @@ class MainWindow(QMainWindow):
         self.snapshot()
         self.project=working
         self.refresh([selected])
-        self.statusBar().showMessage('Transição aplicada. Arraste a faixa laranja para mover ou ajustar a duração.')
+        if preset:
+            self.library.fx.remember(style)
+        self.statusBar().showMessage('Junção atualizada. Use a aba FX para remover a transição.')
+
+    def _resize_fx_transition(self,clip_id,seconds):
+        owner=self.project.clip(clip_id)
+        if owner is None or owner.placed_transition.get('style') not in FX_REGISTRY:
+            return
+        working=copy.deepcopy(self.project)
+        try:
+            place_transition(working,owner.track_id,owner.timeline_start,max(.05,seconds),
+                             owner.placed_transition['style'],owner_id=clip_id,snap=.002)
+        except ValueError as exc:
+            self.statusBar().showMessage(str(exc),6500)
+            return
+        if working!=self.project:
+            self.snapshot()
+            self.project=working
+            self.refresh([clip_id])
 
     def set_speed(self,clip_id,value):
         if value is None:return
@@ -4674,6 +4719,14 @@ class MainWindow(QMainWindow):
         self.transport.set_playing(playing)
 
     def _live_error(self,message):
+        from berofel.services import fx_gpu
+        if fx_gpu.recoverable(message):
+            fx_gpu.prefer(False)
+            self.library.fx.vulkan.setChecked(False)
+            self.stop_playback()
+            self.statusBar().showMessage('Vulkan indisponível. A prévia será retomada com CPU.',6500)
+            QTimer.singleShot(0,self.toggle_play)
+            return
         self.stop_playback()
         self.statusBar().showMessage('Falha no preview multitrilha: '+message[:150])
         QMessageBox.warning(self,'Prévia multitrilha',
@@ -4984,6 +5037,12 @@ class MainWindow(QMainWindow):
                     'Você editou o material durante a análise. Nada foi inserido; reabra o Clipador para atualizar os tempos.')
                 return
             dialog.set_results(result)
+            self._fx_clipper_candidates=tuple(
+                {**{key:item[key] for key in ('clip_id','source','source_start','source_end','score')},
+                 'semantic':item.get('text_rank_score')}
+                for item in result.get('candidates',())
+                if all(key in item for key in ('clip_id','source','source_start','source_end','score'))
+            )
             if context['missing']:
                 dialog.status.setText(dialog.status.text()+' Blocos sem transcrição foram avaliados '
                     'somente pelos sinais disponíveis, sem nova transcrição.')

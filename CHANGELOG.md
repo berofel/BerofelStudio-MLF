@@ -1,4 +1,13 @@
-## Próxima atualização (ainda não publicada)
+## 0.10.0-alpha.6 — Berofel FX Engine 1.0
+
+- Biblioteca FX com pesquisa, favoritos, prévias sob demanda e pilhas reversíveis por clipe.
+- Transições FFmpeg na junção, presets visuais, animações, colorização, LUT 3D, efeitos de áudio e gerador de sons.
+- AutoFX opcional sobre evidências locais já disponíveis, sem reanálise neural.
+- Congelamento, reversão em janelas, ajustes de velocidade e rampas por etapas, com proteção de mídia e vínculos.
+- Cache localizado de quadros FX e Vulkan experimental para inversões após sonda de equivalência.
+- Arquitetura, parâmetros, protocolo de teste e limites em `docs/BEROFEL_FX_ENGINE.md`.
+
+## Alterações acumuladas do snapshot alpha.5
 
 - BVI 3.2 Auto Studio integrado como pós-processamento não destrutivo único após montagem BVI 3.1 e antes da masterização antiga. O WAV atuado original permanece intacto; uma saída separada só é publicada após validar WAV e sidecar.
 - O painel de narração agora possui o controle salvo “Tratamento automático de voz · BVI 3.2 Auto Studio”, ativado por padrão nas preferências da interface e executado somente com atuação BVI 3.1 habilitada.

@@ -25,6 +25,8 @@ def merge_reports(project, reports):
 def timeline_words(project):
     out=[];seen=set()
     for clip in project.clips:
+        if clip.reverse_time:
+            continue
         if clip.kind not in ('video','audio') or not clip.include_audio and clip.kind == 'video':
             continue
         source=str(Path(clip.source).resolve())

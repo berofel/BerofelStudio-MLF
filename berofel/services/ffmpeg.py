@@ -22,20 +22,29 @@ def ffmpeg_path():
         raise RuntimeError('FFmpeg não foi encontrado no pacote, no PATH nem em imageio-ffmpeg.')
 
 
-@lru_cache(maxsize=24)
 def supports_filter(name: str, executable: str | None = None) -> bool:
-    """Check the actual FFmpeg binary for an audio/video filter once per name."""
+    """Share the installed filter inventory between all effects."""
     binary=executable or ffmpeg_path()
     if not re.fullmatch(r'[A-Za-z0-9_]+',str(name)):return False
+    try:
+        stat=Path(binary).stat()
+    except OSError:
+        return False
+    return name in _filter_inventory(binary,stat.st_size,stat.st_mtime_ns)
+
+
+@lru_cache(maxsize=8)
+def _filter_inventory(binary, size, mtime):
     try:
         result=subprocess.run([binary,'-hide_banner','-filters'],capture_output=True,
             text=True,errors='replace',timeout=15,
             creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     except (OSError,subprocess.TimeoutExpired):
-        return False
+        return frozenset()
     listing=result.stdout+'\n'+result.stderr
-    return bool(result.returncode==0 and re.search(
-        rf'^\s*[A-Z. ]{{3}}\s+{re.escape(name)}\s',listing,re.MULTILINE))
+    if result.returncode:
+        return frozenset()
+    return frozenset(re.findall(r'^\s*[A-Z. ]{3}\s+([A-Za-z0-9_]+)\s',listing,re.MULTILINE))
 
 
 @lru_cache(maxsize=12)

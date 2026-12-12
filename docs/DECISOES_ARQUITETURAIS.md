@@ -2,6 +2,10 @@
 
 Registros de decisões confirmadas pelo código atual. Uma decisão não substitui os testes descritos em `VALIDACAO_010_ALPHA1_LOCAL.md`.
 
+## Berofel FX — Presets declarativos no compositor compartilhado
+
+A sequência canônica guarda a pilha em `Clip.fx`. Âncoras de fonte mantêm fase em recortes e janelas. O catálogo controla as operações e o FFmpeg aplica somente filtros detectados e parâmetros validados. Janelas de prévia e exportação chamam o mesmo compositor e podem inserir um preroll local para transições e filtros com memória. A transição na junção usa o último quadro de saída para preservar trims, duração e sincronização. A prévia usa proxies e cache localizado de quadros. Vulkan é opt-in após teste de equivalência, com CPU disponível. [Contrato, testes e limites](BEROFEL_FX_ENGINE.md).
+
 ## ADR-001 — Um único modelo de sequência e conversão de tempo
 
 - **Estado:** Aceita para a linha 0.10.0-alpha.1.

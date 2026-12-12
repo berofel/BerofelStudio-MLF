@@ -110,6 +110,9 @@ class Clip:
     chroma_fill_anchor: float = 0.0
     chroma_fill_clip_id: str = ''
     placed_transition: dict = field(default_factory=dict)
+    fx: list[dict] = field(default_factory=list)
+    freeze_at: float | None = None
+    reverse_time: bool = False
     director_source_id: str = ''
     director_occurrence_id: str = ''
     director_mute: float = 1.0     # multiplicador de ganho para fala de comando
@@ -121,6 +124,12 @@ class Clip:
     @property
     def timeline_end(self) -> float:
         return self.timeline_start + self.duration
+
+    def source_slice(self, left: float, right: float) -> tuple[float,float]:
+        """Ascending source interval for a playback-time slice."""
+        if self.reverse_time:
+            return self.end-right*self.speed,self.end-left*self.speed
+        return self.start+left*self.speed,self.start+right*self.speed
 
     def chroma_fill_span(self, fill: Clip) -> tuple[float,float,float]:
         """Timeline-local lead, elapsed time in the fill and usable duration."""
@@ -472,18 +481,27 @@ class Project:
             return False
         if not .05 < time_in_clip < clip.duration - .05:
             return False
-        boundary = clip.start + time_in_clip*clip.speed
-        first = replace(clip, id=new_id(), end=boundary, title=clip.title,
+        left_start,left_end=clip.source_slice(0,time_in_clip)
+        right_start,right_end=clip.source_slice(time_in_clip,clip.duration)
+        from copy import deepcopy
+        from .fx import REGISTRY
+        native_transition=clip.placed_transition.get('style') in REGISTRY
+        first = replace(clip, id=new_id(), start=left_start, end=left_end, title=clip.title, fx=deepcopy(clip.fx),
                         keyframes=slice_keyframes(clip.keyframes, 0, time_in_clip),
-                        placed_transition={},director_source_id=clip.director_source_id or clip.id)
-        second = replace(clip, id=new_id(), start=boundary, title=clip.title,
-                         keyframes=slice_keyframes(clip.keyframes, time_in_clip, clip.duration),
+                        placed_transition=deepcopy(clip.placed_transition) if native_transition else {},
+                        director_source_id=clip.director_source_id or clip.id)
+        second = replace(clip, id=new_id(), start=right_start, end=right_end, title=clip.title,
+                         keyframes=slice_keyframes(clip.keyframes, time_in_clip, clip.duration), fx=deepcopy(clip.fx),
                          timeline_start=clip.timeline_start+time_in_clip,placed_transition={},
                          director_source_id=clip.director_source_id or clip.id)
         first.fade_out=0.0;first.audio_fade_out=0.0
         second.fade_in=0.0;second.audio_fade_in=0.0
         i = self.clips.index(clip)
         self.clips[i:i+1] = [first, second]
+        for owner in self.clips:
+            record=owner.placed_transition
+            if record.get('style') in REGISTRY and record.get('left_id')==clip.id:
+                owner.placed_transition={**record,'left_id':second.id}
         self._reanchor_auto_captions(clip.id,[first,second])
         return True
 
@@ -536,9 +554,13 @@ class Project:
         if not c or not self.track_is_editable(c.track_id):return False
         if side == 'left':
             # novo inicio <= antigo fim; nao permite tempo de origem negativo.
-            delta = max(-c.start, min(c.duration-.10, new_time-c.timeline_start))
+            limit=(max(c.end,c.source_length)-c.end)/c.speed if c.reverse_time else c.start
+            delta = max(-limit, min(c.duration-.10, new_time-c.timeline_start))
             old_duration = c.duration
-            c.start += delta*c.speed
+            if c.reverse_time:
+                c.end -= delta*c.speed
+            else:
+                c.start += delta*c.speed
             c.keyframes=slice_keyframes(c.keyframes, max(0,delta),old_duration) if delta>=0 else (
                 {name:[{**point,'t':point['t']-delta} for point in pts]
                  for name,pts in c.keyframes.items()})
@@ -547,9 +569,12 @@ class Project:
             return True
         if side == 'right':
             delta = new_time-c.timeline_end
-            new_end = c.end + delta*c.speed
-            limit = c.source_length if c.source_length > 0 else max(c.end, new_end)
-            c.end = min(limit, max(c.start+.1*c.speed, new_end))
+            if c.reverse_time:
+                c.start=max(0.,min(c.end-.1*c.speed,c.start-delta*c.speed))
+            else:
+                new_end = c.end + delta*c.speed
+                limit = c.source_length if c.source_length > 0 else max(c.end, new_end)
+                c.end = min(limit, max(c.start+.1*c.speed, new_end))
             c.keyframes=slice_keyframes(c.keyframes,0,c.duration)
             self._sync_auto_captions(c)
             return True
@@ -596,7 +621,7 @@ class Project:
         # track or source edge cannot leave video and separated audio apart.
         seen=set()
         for first,second in pairs:
-            if (first.id in seen or second.id in seen or
+            if (first.id in seen or second.id in seen or first.reverse_time or second.reverse_time or
                     not self.track_is_editable(first.track_id) or
                     not self.track_is_editable(second.track_id) or
                     abs(first.timeline_end-second.timeline_start)>.02):
@@ -715,7 +740,7 @@ class Project:
             if len(left)!=1 or len(right)!=1:
                 return []
             before,after=left[0],right[0]
-            if any(not self.track_is_editable(clip.track_id) for clip in (before,after)):
+            if any(not self.track_is_editable(clip.track_id) or clip.reverse_time for clip in (before,after)):
                 return []
             if before.speed<=0 or middle.speed<=0 or after.speed<=0:
                 return []
@@ -816,13 +841,20 @@ class Project:
         """Aplica intervalos já validados a um único bloco e devolve sobreviventes."""
         clip=self.clip(clip_id)
         if not clip or not self.track_is_editable(clip.track_id):return []
+        from copy import deepcopy
+        from .fx import REGISTRY
         cursor = 0.0
         output_pos = clip.timeline_start
         survivors = []
         for a,b in normalized + [(clip.duration, clip.duration)]:
             if a-cursor > .04:
-                piece = replace(clip, id=new_id(), start=clip.start+cursor*clip.speed,
-                                end=clip.start+a*clip.speed, timeline_start=output_pos,
+                placement=clip.placed_transition
+                if placement.get('style') in REGISTRY and cursor>=.001:
+                    placement={}
+                source_start,source_end=clip.source_slice(cursor,a)
+                piece = replace(clip, id=new_id(), start=source_start,
+                                end=source_end, timeline_start=output_pos,
+                                fx=deepcopy(clip.fx),placed_transition=deepcopy(placement),
                                 director_source_id=clip.director_source_id or clip.id,
                                 keyframes=slice_keyframes(clip.keyframes,cursor,a),
                                 fade_in=clip.fade_in if cursor<.001 else 0,
@@ -834,6 +866,12 @@ class Project:
             cursor = max(cursor,b)
         idx = self.clips.index(clip)
         self.clips[idx:idx+1] = survivors
+        last=next((piece for piece in reversed(survivors)
+                   if (abs(piece.start-clip.start) if clip.reverse_time else abs(piece.end-clip.end))<1e-5),None)
+        for owner in self.clips:
+            record=owner.placed_transition
+            if record.get('style') in REGISTRY and record.get('left_id')==clip.id:
+                owner.placed_transition={**record,'left_id':last.id} if last else {}
         self._reanchor_auto_captions(clip_id,survivors)
         return survivors
 

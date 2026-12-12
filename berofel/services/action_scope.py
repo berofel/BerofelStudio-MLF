@@ -51,7 +51,8 @@ def resolve_scope(project, spec: ScopeSpec, kinds: Iterable[str] = AUDIO_KINDS):
         raise ValueError('Alcance desconhecido: '+str(spec.mode))
     accepted = frozenset(kinds)
     selected = set(spec.selected_ids)
-    candidates = [c for c in project.clips if c.kind in accepted and c.duration > 0.045]
+    candidates = [c for c in project.clips
+                  if c.kind in accepted and c.duration > 0.045 and not c.reverse_time]
     if spec.mode in ('one', 'selected'):
         candidates = [c for c in candidates if c.id in selected]
         if spec.mode == 'one' and len(candidates) != 1:

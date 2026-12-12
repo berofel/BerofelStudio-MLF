@@ -7,6 +7,8 @@ from __future__ import annotations
 import math
 from pathlib import Path
 from berofel.core.editing import snap_time, TRANSITION_MIME, TRANSITION_STYLES
+from .fx_panel import FX_MIME, display_name
+from berofel.core.fx import REGISTRY
 from berofel.core.motion import ANIMATABLE, value_at
 from berofel.services.timeline_visuals import TimelineVisualCache
 from berofel.services.director_timeline import DIRECTOR_MIME
@@ -316,6 +318,8 @@ class TimelineView(QGraphicsView):
     slide_requested = Signal(str,float)
     media_dropped = Signal(str,str,float)
     transition_dropped = Signal(str,str,float,str)
+    transition_resized = Signal(str,float)
+    effect_dropped = Signal(str,str)
     director_dropped = Signal(str,str,float)
     mode_changed = Signal(bool)
     play_toggle_requested = Signal()
@@ -427,14 +431,17 @@ class TimelineView(QGraphicsView):
                 self.items_by_id[clip.id]=item
                 if clip.placed_transition:
                     effect=clip.placed_transition
+                    native=effect['style'] in REGISTRY
                     badge=QGraphicsRectItem(QRectF(0,0,min(item.rect().width(),
-                        max(18.,float(effect['duration'])*sec_w)),12),item)
+                        max(8. if native else 18.,float(effect['duration'])*sec_w)),12),item)
                     badge.setBrush(QColor('#a05119'))
                     badge.setPen(QPen(QColor('#ffb16e')))
                     badge.setZValue(200)
                     badge.setData(5,clip.id)
-                    badge.setToolTip(TRANSITION_STYLES.get(effect['style'],'Transição')+
-                                     ' · arraste para reposicionar')
+                    instructions=(' · arraste a ponta direita para redimensionar'
+                                  if native else ' · arraste para reposicionar')
+                    badge.setToolTip(TRANSITION_STYLES.get(effect['style'],display_name(effect['style']))+
+                                     instructions)
             y += height
         self.playhead=self.scene_.addLine(0,0,0,y,QPen(QColor('#ff8126'),1.8))
         self.playhead.setZValue(100)
@@ -566,7 +573,11 @@ class TimelineView(QGraphicsView):
                 event.accept(); return
             top=self.scene_.itemAt(point,self.transform())
             if top and top.data(5):
-                self._transition_press=(str(top.data(5)),event.position())
+                owner=self.project.clip(str(top.data(5)))
+                begin=top.scenePos().x()
+                resize=(owner.placed_transition.get('style') in REGISTRY
+                        and point.x()-begin>=top.rect().width()-6)
+                self._transition_press=(owner.id,event.position(),top if resize else None)
                 event.accept();return
             item=self._clip_at(point)
             if item is None and not event.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -644,7 +655,12 @@ class TimelineView(QGraphicsView):
 
     def mouseMoveEvent(self,event):
         if self._transition_press and event.buttons() & Qt.MouseButton.LeftButton:
-            clip_id, origin=self._transition_press
+            clip_id,origin,badge=self._transition_press
+            if badge is not None:
+                point=self.mapToScene(event.position().toPoint())
+                width=max(8.,min(badge.parentItem().rect().width(),point.x()-badge.scenePos().x()))
+                badge.setRect(QRectF(0,0,width,badge.rect().height()))
+                event.accept();return
             if (event.position()-origin).manhattanLength()>=QApplication.startDragDistance():
                 self._transition_press=None
                 clip=self.project.clip(clip_id)
@@ -734,6 +750,7 @@ class TimelineView(QGraphicsView):
     def cancel_drag(self):
         drag,self._drag=self._drag,None
         self._empty_press=None
+        self._restore_transition_badge()
         self._transition_press=None
         if not drag:
             return
@@ -746,6 +763,16 @@ class TimelineView(QGraphicsView):
             setattr(drag['item'].clip,drag['field'],drag['original'])
 
     def mouseReleaseEvent(self,event):
+        if self._transition_press and event.button()==Qt.MouseButton.LeftButton:
+            clip_id,origin,badge=self._transition_press
+            if badge is not None:
+                width=badge.rect().width()
+                self._restore_transition_badge()
+                self._transition_press=None
+                if (event.position()-origin).manhattanLength()>=3:
+                    self.transition_resized.emit(clip_id,width/self.pps)
+                event.accept()
+                return
         self._transition_press=None
         empty_press=self._empty_press
         self._empty_press=None
@@ -801,6 +828,15 @@ class TimelineView(QGraphicsView):
                 (event.position().toPoint()-empty_press).manhattanLength()<5):
             self.set_cursor(self.mapToScene(event.position().toPoint()).x()/self.pps)
             self.seek_requested.emit(self.cursor_time)
+
+    def _restore_transition_badge(self):
+        if not self._transition_press:
+            return
+        clip_id,_,badge=self._transition_press
+        clip=self.project.clip(clip_id)
+        if badge is not None and clip and clip.placed_transition:
+            width=max(8.,clip.placed_transition['duration']*self.pps)
+            badge.setRect(QRectF(0,0,min(width,badge.parentItem().rect().width()),badge.rect().height()))
 
     def mouseDoubleClickEvent(self,event):
         point=self.mapToScene(event.position().toPoint())
@@ -968,11 +1004,18 @@ class TimelineView(QGraphicsView):
 
     def dragEnterEvent(self,event):
         if (event.mimeData().hasUrls() or event.mimeData().hasFormat(TRANSITION_MIME)
-                or event.mimeData().hasFormat(DIRECTOR_MIME)):
+                or event.mimeData().hasFormat(DIRECTOR_MIME) or event.mimeData().hasFormat(FX_MIME)):
             event.acceptProposedAction()
         else: super().dragEnterEvent(event)
 
     def dragMoveEvent(self,event):
+        if event.mimeData().hasFormat(FX_MIME):
+            point=self.mapToScene(event.position().toPoint())
+            if self._clip_at(point) and event.position().y()>=RULER_HEIGHT:
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+            return
         if event.mimeData().hasFormat(TRANSITION_MIME) or event.mimeData().hasFormat(DIRECTOR_MIME):
             point=self.mapToScene(event.position().toPoint())
             if self._row_at(point.y()) and event.position().y()>=RULER_HEIGHT:
@@ -983,6 +1026,14 @@ class TimelineView(QGraphicsView):
         else: super().dragMoveEvent(event)
 
     def dropEvent(self,event):
+        if event.mimeData().hasFormat(FX_MIME):
+            point=self.mapToScene(event.position().toPoint())
+            item=self._clip_at(point)
+            if item and event.position().y()>=RULER_HEIGHT:
+                token=bytes(event.mimeData().data(FX_MIME)).decode('ascii','replace')
+                self.effect_dropped.emit(token,item.clip_id)
+                event.acceptProposedAction()
+            return
         if event.mimeData().hasFormat(DIRECTOR_MIME):
             point=self.mapToScene(event.position().toPoint())
             track_id=self._row_at(point.y())
@@ -996,7 +1047,9 @@ class TimelineView(QGraphicsView):
             track_id=self._row_at(point.y())
             style=bytes(event.mimeData().data(TRANSITION_MIME)).decode('ascii','replace')
             owner=bytes(event.mimeData().data(TRANSITION_MIME+'-owner')).decode('utf-8','replace')
-            if track_id and style in TRANSITION_STYLES and event.position().y()>=RULER_HEIGHT:
+            preset=REGISTRY.get(style)
+            known=style in TRANSITION_STYLES or (preset and preset.category=='transition')
+            if track_id and known and event.position().y()>=RULER_HEIGHT:
                 self.transition_dropped.emit(style,track_id,max(0.,point.x()/self.pps),owner)
                 event.acceptProposedAction()
             return
@@ -1085,6 +1138,8 @@ class TimelineWidget(QWidget):
     slide_requested = Signal(str,float)
     media_dropped = Signal(str,str,float)
     transition_dropped = Signal(str,str,float,str)
+    transition_resized = Signal(str,float)
+    effect_dropped = Signal(str,str)
     director_dropped = Signal(str,str,float)
     mode_changed = Signal(bool)
     play_toggle_requested = Signal()
@@ -1119,6 +1174,8 @@ class TimelineWidget(QWidget):
         self.view.slide_requested.connect(self.slide_requested)
         self.view.media_dropped.connect(self.media_dropped)
         self.view.transition_dropped.connect(self.transition_dropped)
+        self.view.transition_resized.connect(self.transition_resized)
+        self.view.effect_dropped.connect(self.effect_dropped)
         self.view.director_dropped.connect(self.director_dropped)
         self.view.mode_changed.connect(self.mode_changed)
         self.view.play_toggle_requested.connect(self.play_toggle_requested)

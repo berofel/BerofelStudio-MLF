@@ -11,7 +11,9 @@ Para verificar o motor de áudio e vídeo, execute `VERIFICAR_MOTOR.bat`.
 
 > **Hotfix 0.9.1 (Windows):** veja `docs/CORRECAO_091_WHISPER_QWEN.md` para testar o conserto de `metadata_errors` no Whisper e a busca de releases do llama.cpp para Qwen. Não é preciso reinstalar os modelos já baixados.
 
-# BerofelStudio 0.10.0-alpha.3 — editor multitrilha com IA local
+# BerofelStudio 0.10.0-alpha.6 — editor multitrilha com IA local
+
+A biblioteca **FX** reúne transições, efeitos de vídeo e áudio, animação, colorização e AutoFX no compositor local. Veja [Berofel FX Engine](docs/BEROFEL_FX_ENGINE.md).
 
 > **Versão de testes local para Windows.** A interface foi reorganizada a partir das referências do editor antigo e conectada ao motor multitrilha atual. A linha de voz usa exclusivamente Qwen3-TTS Base 0.6B, em um worker CPU persistente; referências autorizadas são copiadas para perfis privados e o `voice_clone_prompt` é mantido em cache versionado para reutilização. Narração rápida e clonagem detalhada usam a mesma API e o mesmo checkpoint. Pocket TTS foi retirado dos instaladores/atalhos ativos, sem apagar caches e áudios preexistentes do usuário. EQ/pitch/velocidade, timeline e exportação permanecem independentes da inferência TTS. Veja o benchmark e os limites da validação real em `docs/BENCHMARK_QWEN3_TTS_20261118.md`.
 
@@ -118,7 +120,7 @@ Modelos não vêm embutidos no arquivo ZIP; arquivos e transcrições podem cont
 4. Opcionalmente use **`INSTALAR_TODAS_AS_IAS.bat`** para Whisper/Silero e Qwen de análise. Qwen3-TTS Base usa instalador isolado próprio e não exige login no Hugging Face.
 5. Execute **`TESTAR_EDITOR_07.bat`**, **`VERIFICAR_MOTOR.bat`** e **`TESTAR_PREVIEW_WINDOWS.bat`** para obter diagnósticos objetivos, inclusive teste de prévia Qt no Windows.
 
-**Atenção:** ainda faltam recursos de uma suíte completa: máscaras complexas/chroma key, correção por curvas/LUT, estabilização, presets avançados de legendas, mapa de remapeamento de velocidade variável dentro de um clipe, edição gráfica de curvas e validação extensa de 4K/VFR/GPU. As melhorias 0.7 não garantem que todo projeto seja reproduzido em tempo real; use proxies e 640px na prévia para máquinas modestas.
+O editor oferece Chroma Key, LUT 3D, máscaras procedurais e rampas de velocidade por etapas. Estabilização, remapeamento contínuo, edição gráfica avançada de curvas e validação extensa de 4K/VFR/GPU permanecem pendentes. Use proxies e prévia de 640 px em máquinas modestas.
 
 ---
 

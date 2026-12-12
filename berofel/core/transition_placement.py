@@ -3,6 +3,7 @@ from copy import deepcopy
 import math
 
 from .editing import TRANSITION_STYLES
+from .fx import REGISTRY
 
 _FIELDS = ('timeline_start', 'start', 'end', 'fade_in', 'audio_fade_in', 'audio_fade_out',
            'keyframes', 'stack_order')
@@ -16,12 +17,12 @@ def _remove_placement(project, owner):
     record = owner.placed_transition
     if not record:
         raise ValueError('A transição já foi removida.')
-    for clip_id, expected in record['after'].items():
+    for clip_id, expected in record.get('after',{}).items():
         clip = project.clip(clip_id)
         if (clip is None or not project.track_is_editable(clip.track_id)
                 or any(getattr(clip,field)!=value for field,value in expected.items())):
             raise ValueError('Os blocos da transição mudaram. Use Desfazer para preservar essas edições.')
-    for clip_id, previous in record['before'].items():
+    for clip_id, previous in record.get('before',{}).items():
         clip = project.clip(clip_id)
         for field, value in previous.items():
             setattr(clip, field, deepcopy(value))
@@ -71,7 +72,9 @@ def place_transition(project, track_id, at, duration, style, *, owner_id='', sna
 
     The caller supplies a disposable project copy and publishes it only on success.
     """
-    if (style not in TRANSITION_STYLES or not math.isfinite(at)
+    preset = REGISTRY.get(style)
+    native = preset is not None and preset.category=='transition'
+    if ((style not in TRANSITION_STYLES and not native) or not math.isfinite(at)
             or not math.isfinite(duration) or duration < .05
             or not project.track_is_editable(track_id)):
         raise ValueError('Escolha uma faixa de vídeo editável e uma duração válida.')
@@ -87,6 +90,24 @@ def place_transition(project, track_id, at, duration, style, *, owner_id='', sna
                  for left, right in zip(clips, clips[1:])
                  if abs(left.timeline_end-right.timeline_start) <= .002
                  and abs(right.timeline_start-at) <= snap]
+    if native:
+        eligible = [pair for pair in junctions if junction is None or
+                    (pair[1].id,pair[2].id)==junction]
+        if not eligible:
+            raise ValueError('Solte junto ao corte entre dois clipes visuais adjacentes.')
+        _, left, right = min(eligible,key=lambda pair:pair[0])
+        if right.placed_transition:
+            raise ValueError('Já há uma transição nessa junção.')
+        if preset.operation!='cut':
+            fps=max(1,project.fps)
+            frames=min(int(right.duration*fps+1e-6),round(duration*fps))
+            if left.duration<1/fps-1e-6 or frames<2:
+                raise ValueError('A transição precisa de um quadro de saída e ao menos dois de entrada.')
+            right.placed_transition={
+                'version':preset.version, 'style':style, 'left_id':left.id,
+                'cut_time':right.timeline_start, 'duration':frames/fps,
+            }
+        return right.id
     interior = not junctions
     if junction is not None:
         selected=next(((left,right,margin) for left,right,margin in
@@ -159,3 +180,24 @@ def place_transition(project, track_id, at, duration, style, *, owner_id='', sna
         'after': {clip_id: after[clip_id] for clip_id in changed},
     }
     return right.id
+
+
+def native_transitions(project):
+    """Resolve junctions through persistent IDs. A moved or deleted clip can
+    invalidate a junction without altering the clips or any other effects."""
+    clips={clip.id:clip for clip in project.clips}
+    by_right={}
+    for right in project.clips:
+        record=right.placed_transition
+        preset=REGISTRY.get(record.get('style'))
+        if preset is None or preset.category!='transition' or preset.operation=='cut':
+            continue
+        left=clips.get(record.get('left_id'))
+        if (left is None or left.track_id!=right.track_id
+                or left.kind not in ('video','image') or right.kind not in ('video','image')
+                or abs(left.timeline_end-right.timeline_start)>.002):
+            continue
+        duration=min(float(record['duration']),right.duration)
+        if duration>0 and math.isfinite(duration):
+            by_right[right.id]=(preset,left.id,right.timeline_start,duration)
+    return by_right

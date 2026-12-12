@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from berofel.core.editing import TRANSITION_MIME, TRANSITION_STYLES
+from .fx_panel import FxLibrary
 
 
 class TransitionButton(QPushButton):
@@ -164,6 +165,8 @@ class LibraryDock(QFrame):
         self.transition_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.transition_scroll.setWidget(self.transition_page)
         self.stack.addWidget(self.transition_scroll)
+        self.fx=FxLibrary(self)
+        self.stack.addWidget(self.fx)
         self.show_page('media')
         self._set_compact_labels(self.width()<245)
 
@@ -182,7 +185,7 @@ class LibraryDock(QFrame):
         self.marker_heading.setText('MARCADORES' if compact else 'MARCADORES DA TIMELINE')
 
     def show_page(self,key):
-        index={'media':0,'markers':1,'transitions':2}.get(key)
+        index={'media':0,'markers':1,'transitions':2,'fx':3}.get(key)
         if index is None:return
         self.stack.setCurrentIndex(index)
         for name,button in self.nav_buttons.items():button.setChecked(name==key)

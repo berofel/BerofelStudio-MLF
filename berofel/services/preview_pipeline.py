@@ -20,6 +20,7 @@ import subprocess
 
 from berofel.core.project import Project
 from berofel.core.motion import slice_keyframes
+from berofel.core.transition_placement import native_transitions
 from berofel.services.export_multitrack import _graph_and_inputs
 from berofel.services.proxies import find_proxy
 from berofel.services.ffmpeg import ffmpeg_path, filter_complex_file_args, supports_filter
@@ -82,6 +83,11 @@ def crop_project(project: Project, position: float, length: float | None = None,
     if result._chroma_links is None:
         result._chroma_links=project.chroma_fill_links()
     result._chroma_canvas=getattr(project,'_chroma_canvas',(project.width,project.height))
+    result._fx_transitions={
+        owner:(preset,left,cut-start,span)
+        for owner,(preset,left,cut,span) in native_transitions(project).items()
+        if cut < end and cut+span > start
+    }
     for clip in project.clips:
         left = max(start, clip.timeline_start)
         right = min(end, clip.timeline_end)
@@ -89,16 +95,19 @@ def crop_project(project: Project, position: float, length: float | None = None,
             continue
         delta = left - clip.timeline_start
         original,offset=existing_fade_windows.get(clip.id,(clip,0.))
-        if any((original.fade_in,original.fade_out,original.audio_fade_in,original.audio_fade_out)):
+        if original.keyframes or any((original.fade_in,original.fade_out,
+                                      original.audio_fade_in,original.audio_fade_out)):
             result._fade_windows[clip.id]=(original,offset+delta)
-        result.clips.append(replace(clip, start=clip.start + delta*clip.speed,
-                                    end=clip.start + (delta+right-left)*clip.speed,
+        source_start,source_end=clip.source_slice(delta,delta+right-left)
+        result.clips.append(replace(clip, start=source_start,end=source_end,
                                     keyframes=slice_keyframes(clip.keyframes,delta,delta+right-left),
                                     fade_in=max(0,clip.fade_in-delta),
                                     fade_out=max(0,clip.fade_out-(clip.timeline_end-right)),
                                     audio_fade_in=max(0,clip.audio_fade_in-delta),
                                     audio_fade_out=max(0,clip.audio_fade_out-(clip.timeline_end-right)),
                                     timeline_start=left-start))
+    if result._fx_transitions or any(clip.fx for clip in result.clips):
+        result._fx_window=(project,start,end,preview_width)
     if preview_width:
         preview_width = max(160, int(preview_width))
         ratio = preview_width / max(1, project.width)
@@ -131,6 +140,18 @@ def _window_length(project: Project, position: float, preferred: float) -> float
     """Limita densidade de clipes, não duração de projeto ou quantidade total."""
     remaining = float(project.duration) - position
     length = min(remaining, preferred)
+    reversed_clips=[clip for clip in _overlapping_clips(project,position,position+length)
+                    if clip.reverse_time]
+    if reversed_clips:
+        # Bound decoded frames retained by the native reverse filter, even at
+        # UHD. Windows run consecutively in timeline order with source slices
+        # selected in reverse. Audio accumulates only the matching window.
+        frame_bytes=project.width*project.height*4
+        simultaneous=max(1,len({clip.track_id for clip in reversed_clips if clip.kind=='video'}))
+        budget_frames=max(2,80*1024**2//(frame_bytes*simultaneous))
+        length=min(length,max(PREVIEW_MIN_WINDOW,min(4.,budget_frames/project.fps)))
+        if length<remaining:
+            length=max(1,math.floor(length*project.fps))/project.fps
     # Quando possível, terminar em um corte já existente para não criar uma
     # descontinuidade artificial dentro de uma fala longa.
     if length > 12:
@@ -190,10 +211,11 @@ def prepare_commands(project: Project, position: float, tempdir: str | Path,
     for attempt in range(12):
         window_project, duration = crop_project(project, position, length, preview_width)
         window_project.fps = fps
+        window_project._fx_use_proxies=True
         # Proxies somente na prévia, sem afetar exportação original.
         for clip in window_project.clips:
             # O proxy H.264 descarta alfa e altera a crominância da máscara.
-            if clip.kind == 'video' and not clip.chroma_enabled:
+            if clip.kind == 'video' and not clip.chroma_enabled and not clip.reverse_time:
                 lightweight = find_proxy(clip.source)
                 if lightweight: clip.source = lightweight
         vi, vf, _ = _graph_and_inputs(window_project, str(tempdir / 'video'),
